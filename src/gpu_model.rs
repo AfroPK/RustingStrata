@@ -88,6 +88,15 @@ use host_share::{HOST_BLOCKS, HostShare};
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
 fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
 
+/// Extra VRAM headroom kept free on Windows WDDM (default 64 MiB; override via `STRATA_WDDM_SLACK_MB`).
+/// Linux/macOS return 0 unless `STRATA_WDDM_SLACK_MB` is explicitly set.
+fn wddm_slack_bytes() -> usize {
+    std::env::var("STRATA_WDDM_SLACK_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20
+}
+
 /// What is allocated in device memory after the expert slots and has no budget of its own: the prefetch's i32 per
 /// token per expert used, `HostShare`'s hidden buffer, and the hyper-connection counts. Each takes an allocation of its
 /// own, which HIP rounds to 2 MiB and Vulkan gives its own block, so the reserve adds a granule per buffer. The prefill
@@ -541,7 +550,7 @@ struct DFlashGpu {
     /// Number of verified target rows (`0..=TMAX`) in `th` waiting to be committed to `layers[*].kc/vc`.
     pend_ctx: usize,
     short: Option<Shortlist>,
-    short_oob: std::cell::Cell<usize>,
+    short_oob: std::cell::Cell<u64>,
     use_short: std::cell::Cell<bool>,
     cur_block: std::cell::Cell<usize>,
     low_streak: std::cell::Cell<u8>,
@@ -672,9 +681,29 @@ struct MtpHead {
     adapt_skip: u8,
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     short: Option<Shortlist>,
-    /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
-    short_oob: std::cell::Cell<usize>,
+    /// 64-token sliding bitmask of out-of-shortlist decoded tokens (>4 in window disables shortlist).
+    short_oob: std::cell::Cell<u64>,
     use_short: std::cell::Cell<bool>,
+}
+
+/// Updates the shortlist out-of-vocabulary sliding window and returns `(new_window, keep_shortlist)`.
+/// - Long prompts (`tokens.len() > 64`): only disable when `> 4` AND `> 5%` of tokens fall outside the shortlist
+///   (disables immediately for CJK/non-Latin prompts without false-triggering on Unicode symbols in 25K-128K code prompts).
+/// - Decode / short sequences (`tokens.len() <= 64`): 64-token rolling bitmask — disables within 5 OOB tokens in a
+///   64-token window without false-triggering on scattered Unicode comments over a 20K-token reply.
+fn update_short_oob(in_set: &[bool], mut win: u64, tokens: &[u32]) -> (u64, bool) {
+    if tokens.len() > 64 {
+        let oob = tokens.iter().filter(|&&tok| !in_set.get(tok as usize).copied().unwrap_or(false)).count();
+        return (win, !(oob > 4 && oob * 20 > tokens.len()));
+    }
+    for &tok in tokens {
+        let miss = !in_set.get(tok as usize).copied().unwrap_or(false);
+        win = (win << 1) | u64::from(miss);
+        if win.count_ones() > 4 {
+            return (win, false);
+        }
+    }
+    (win, true)
 }
 
 fn parse_mtp_adapt_thresh(s: &str) -> Option<(u32, u32)> {
@@ -1856,10 +1885,7 @@ impl<'a> GpuModel<'a> {
                 // leaving Linux/macOS behavior unchanged when `STRATA_WDDM_SLACK_MB` is unset.
                 None => {
                     let wddm_reserve = cfg!(target_os = "windows") || std::env::var_os("STRATA_WDDM_SLACK_MB").is_some();
-                    let slack = std::env::var("STRATA_WDDM_SLACK_MB")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
+                    let slack = wddm_slack_bytes();
                     let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
                     free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
                 }
@@ -2049,20 +2075,12 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn note_short_tokens(&self, tokens: &[u32]) {
-        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<usize>, use_c: &std::cell::Cell<bool>| {
+        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<u64>, use_c: &std::cell::Cell<bool>| {
             if !use_c.get() { return; }
             let Some(sl) = short else { return };
-            let mut oob = oob_c.get();
-            for &tok in tokens {
-                if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
-                    oob += 1;
-                    if oob > 4 {
-                        use_c.set(false);
-                        break;
-                    }
-                }
-            }
-            oob_c.set(oob);
+            let (win, keep) = update_short_oob(&sl.in_set, oob_c.get(), tokens);
+            oob_c.set(win);
+            if !keep { use_c.set(false); }
         };
         let t = self.tail();
         if let Some(h) = &t.mtp { track(&h.short, &h.short_oob, &h.use_short); }
@@ -2429,11 +2447,29 @@ impl<'a> GpuModel<'a> {
             }
             Ok(fresh)
         };
-        // Bytes the new caches of every layer need over the old ones.
+        // Bytes the new caches of every layer need over the old ones, and their total size while both old & new live.
         let need: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
             Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| (b.len() / cap * new).saturating_sub(b.len())).sum::<usize>()),
             _ => None,
         }).sum();
+        let new_total: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
+            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| b.len() / cap * new).sum::<usize>()),
+            _ => None,
+        }).sum();
+        // On Windows WDDM (or with STRATA_WDDM_SLACK_MB), allocation silently overcommits into shared RAM instead of
+        // failing with OOM. Shrink the expert cache proactively so `new_total + slack` fits in local VRAM with 0 spill.
+        let wddm_slack = wddm_slack_bytes();
+        if wddm_slack > 0 && need > 0 {
+            if let (Some(cache), Ok((free, _))) = (self.cache.as_mut(), g.mem_info()) {
+                // Keep full `wddm_slack` free after the old buffers drop, and at least 64 MiB free during the dtod copy.
+                let want = (need + wddm_slack).max(new_total + (64 << 20));
+                if free < want {
+                    let short = want - free;
+                    let budget = cache.slot_bytes_total().saturating_sub(short);
+                    if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
+                }
+            }
+        }
         let mut fresh = match grow(self) {
             Ok(f) => f,
             Err(e) if self.cache.is_some() && e.is::<KvNoRoom>() => {
@@ -6253,6 +6289,32 @@ mod tests {
             }
             gm.reset().unwrap();
         });
+    }
+
+    #[test]
+    fn shortlist_oob_sliding_window_and_prompt_ratio() {
+        use super::update_short_oob;
+        let mut in_set = vec![true; 100];
+        in_set[99] = false; // OOB token (e.g. CJK or rare symbol)
+        // 1. Long 25K code prompt with 30 scattered Unicode/OOB tokens (< 5%): stays enabled.
+        let mut long_code = vec![10u32; 25_000];
+        for i in 0..30 { long_code[i * 800] = 99; }
+        assert!(update_short_oob(&in_set, 0, &long_code).1);
+        // 2. Long CJK prompt (20% OOB > 5%): disables immediately.
+        let mut long_cjk = vec![10u32; 1000];
+        for i in (0..1000).step_by(5) { long_cjk[i] = 99; }
+        assert!(!update_short_oob(&in_set, 0, &long_cjk).1);
+        // 3. 20K code decode with 1 OOB symbol every 200 tokens: never triggers > 4 in 64-tok window.
+        let mut win = 0u64;
+        for step in 0..5000 {
+            let toks = if step % 50 == 0 { [99, 10, 11, 12] } else { [10, 11, 12, 13] };
+            let (nw, keep) = update_short_oob(&in_set, win, &toks);
+            assert!(keep, "scattered symbol at step {step} falsely disabled shortlist");
+            win = nw;
+        }
+        // 4. Model switches to CJK during decode: disables within 5 OOB tokens.
+        let (_, keep) = update_short_oob(&in_set, win, &[99, 99, 99, 99, 99]);
+        assert!(!keep);
     }
 }
 

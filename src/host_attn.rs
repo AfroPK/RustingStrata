@@ -425,13 +425,24 @@ pub unsafe extern "C" fn callback(user: *mut std::ffi::c_void) {
     run(unsafe { &*(user as *const HostAttn) });
 }
 
-/// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
-pub fn on_host(il: usize) -> bool {
-    match std::env::var("STRATA_KV_HOST").ok().as_deref() {
+/// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `A..B`: half-open range
+/// `[A, B)` e.g. `0..40` to keep an MTP dense head in VRAM, `all`: every layer).
+fn parse_on_host(spec: Option<&str>, il: usize) -> bool {
+    match spec {
         None | Some("") => false,
         Some("all") => true,
-        Some(v) => v.parse::<usize>().is_ok_and(|n| il >= n),
+        Some(v) => if let Some((a, b)) = v.split_once("..") {
+            let lo = if a.is_empty() { 0 } else { match a.parse::<usize>() { Ok(n) => n, Err(_) => return false } };
+            let hi = if b.is_empty() { usize::MAX } else { match b.parse::<usize>() { Ok(n) => n, Err(_) => return false } };
+            il >= lo && il < hi
+        } else {
+            v.parse::<usize>().is_ok_and(|n| il >= n)
+        },
     }
+}
+
+pub fn on_host(il: usize) -> bool {
+    parse_on_host(std::env::var("STRATA_KV_HOST").ok().as_deref(), il)
 }
 
 /// The CPU side of the `ha_post`/`ha_wait` mailbox at host address `mb` (u32 words: request at 0, context pointer
@@ -975,6 +986,25 @@ mod tests {
                 assert!(md_o < 1e-5, "nt={nt} [{p0}..{p1}] max rel o diff {md_o}");
             }
         }
+    }
+
+    #[test]
+    fn on_host_range_parsing() {
+        assert!(!parse_on_host(None, 0));
+        assert!(!parse_on_host(Some(""), 0));
+        assert!(parse_on_host(Some("all"), 0));
+        assert!(parse_on_host(Some("all"), 40));
+        assert!(!parse_on_host(Some("20"), 19));
+        assert!(parse_on_host(Some("20"), 20));
+        // Half-open range 0..40 keeps main layers on host and blk.40 MTP head in VRAM
+        assert!(parse_on_host(Some("0..40"), 0));
+        assert!(parse_on_host(Some("0..40"), 39));
+        assert!(!parse_on_host(Some("0..40"), 40));
+        assert!(parse_on_host(Some("..40"), 39));
+        assert!(!parse_on_host(Some("..40"), 40));
+        assert!(!parse_on_host(Some("8.."), 7));
+        assert!(parse_on_host(Some("8.."), 8));
+        assert!(!parse_on_host(Some("bad..40"), 0));
     }
 
     #[test]
