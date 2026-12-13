@@ -627,20 +627,21 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
         raw
     };
 
+    let short_max = std::env::var("STRATA_MTP_SHORT_MAX").ok().and_then(|v| v.parse::<usize>().ok());
     let mut ids = Vec::with_capacity(c.n_vocab);
     let mut in_set = vec![false; c.n_vocab];
     for (i, v) in arr.iter().enumerate() {
         let Some(s) = v.as_str() else { return Ok(None); };
-        let keep = i < 4096
-            || s.starts_with("<|")
-            || matches!(s, "<think>" | "</think>")
-            || {
-                let raw = decode_bpe(s);
-                match std::str::from_utf8(&raw) {
-                    Ok(txt) => txt.chars().all(|ch| (ch as u32) <= 0x03FF || (0x2000..=0x2BFF).contains(&(ch as u32))),
-                    Err(_) => raw.len() <= 2,
-                }
-            };
+        let special = s.starts_with("<|") || matches!(s, "<think>" | "</think>");
+        let keep = special
+            || (short_max.is_none_or(|m| i < m)
+                && (i < 4096 || {
+                    let raw = decode_bpe(s);
+                    match std::str::from_utf8(&raw) {
+                        Ok(txt) => txt.chars().all(|ch| (ch as u32) <= 0x03FF || (0x2000..=0x2BFF).contains(&(ch as u32))),
+                        Err(_) => raw.len() <= 2,
+                    }
+                }));
         if keep {
             ids.push(i as u32);
             in_set[i] = true;
@@ -5195,6 +5196,8 @@ impl<'a> GpuModel<'a> {
                                 }
                             } else if nt == 1 {
                                 g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?;
+                            } else if nn == 0 {
+                                g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?;
                             }
                             if !gate_paired { mv(gate, "h", ne, "z", c.ssm_d_inner)?; }
                             if dense.is_some() {
@@ -5204,7 +5207,7 @@ impl<'a> GpuModel<'a> {
                             g.gemvq2(beta, alpha, p("h"), ne, p("hq"), b_dst, g_dst, nt)
                         })?;
                     }
-                    if nn == 0 { g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?; }
+                    if nn == 0 && (mixer_gemm || rows || nt == 1) { g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?; }
                     let scale = 1.0 / (dk as f32).sqrt();
                     if rows {
                         g.batch(&mut || {
