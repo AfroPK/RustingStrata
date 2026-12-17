@@ -1989,7 +1989,7 @@ impl Backend for Vk {
     fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         self.run("hc_mix", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32)])
     }
-    fn hc_norm_xq(&self) -> bool { true }
+    fn hc_norm_xq(&self, n: usize) -> bool { n % 32 == 0 && (self.0.llama == 0 || n % 256 == 0) }
     fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
         if hc == 0 || nt == 0 { return Ok(()); }
         if hc >= 256 || (clear && cnt == 0) {
