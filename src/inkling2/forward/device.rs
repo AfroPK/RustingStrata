@@ -661,7 +661,7 @@ impl Device {
         if let Some(cap) = full_cap && need > cap && !use_host_kv {
             let new_cap = grown(need, m.max_ctx);
             let n = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-            let pad = if is_vk { 256 << 20 } else { 512 << 20 };
+            let pad = if is_vk { 128 << 20 } else { 512 << 20 };
             let bytes = if is_vk {
                 // `kwk` and `kwv` are u16 word counts (2 bytes/word). Include 1-buffer peak overlap during dtod growth.
                 2 * n * new_cap * (kwk + kwv) + 2 * new_cap * kwk.max(kwv) + sc_bytes(c, new_cap) + pad
@@ -674,32 +674,28 @@ impl Device {
             // The expert cache was not enough: on Vulkan keep all expert slabs in VRAM and spill only the 8 growing
             // full-attention KV slots to host-visible GTT; on other backends evict whole expert slabs.
             let free = |d: &dev::Dev| d.parts[0].be.mem_info().map_or(0, |m| m.0);
-            if free(&d) < bytes {
-                if is_vk {
-                    use_host_kv = true;
-                } else {
-                    d.parts[0].be.sync()?;
-                    rebuild = self.pool.as_ref().map(|p| p.layers.iter().enumerate().filter_map(|(ip, l)| l.as_ref().map(|_| ip)).collect());
-                    // Counted here: the driver may report the freed bytes late.
-                    let mut short = bytes - free(&d);
-                    if let Some(mut p) = self.pool.take() {
-                        let got = p.unpin_all(&mut d);
-                        let freed = got.min(short);
-                        d.parts[0].budget = d.parts[0].budget.saturating_sub(freed);
-                        short -= freed;
-                        drop(p);
-                        // The pooled layers have no experts on the device now: `step_fast` would skip their FFN.
+            if free(&d) < bytes && !is_vk {
+                d.parts[0].be.sync()?;
+                rebuild = self.pool.as_ref().map(|p| p.layers.iter().enumerate().filter_map(|(ip, l)| l.as_ref().map(|_| ip)).collect());
+                // Counted here: the driver may report the freed bytes late.
+                let mut short = bytes - free(&d);
+                if let Some(mut p) = self.pool.take() {
+                    let got = p.unpin_all(&mut d);
+                    let freed = got.min(short);
+                    d.parts[0].budget = d.parts[0].budget.saturating_sub(freed);
+                    short -= freed;
+                    drop(p);
+                    // The pooled layers have no experts on the device now: `step_fast` would skip their FFN.
+                    self.all_full = false;
+                }
+                let order: Vec<usize> = (c.loop_start..c.loop_end).chain(0..c.loop_start).chain(c.loop_end..c.n_layer).collect();
+                for &ip in order.iter().rev() {
+                    if short == 0 { break; }
+                    if let Some(fe) = self.layers[ip].full_exps.take() {
+                        // The budget falls too, so the expert cache does not take the room back.
+                        d.parts[0].budget = d.parts[0].budget.saturating_sub(fe.gu.len() + fe.dn.len());
+                        short = short.saturating_sub(fe.gu.len() + fe.dn.len());
                         self.all_full = false;
-                    }
-                    let order: Vec<usize> = (c.loop_start..c.loop_end).chain(0..c.loop_start).chain(c.loop_end..c.n_layer).collect();
-                    for &ip in order.iter().rev() {
-                        if short == 0 { break; }
-                        if let Some(fe) = self.layers[ip].full_exps.take() {
-                            // The budget falls too, so the expert cache does not take the room back.
-                            d.parts[0].budget = d.parts[0].budget.saturating_sub(fe.gu.len() + fe.dn.len());
-                            short = short.saturating_sub(fe.gu.len() + fe.dn.len());
-                            self.all_full = false;
-                        }
                     }
                 }
             }
@@ -716,24 +712,31 @@ impl Device {
             };
         }
         let mut grew_kv = false;
-        let mut spilled_host_kv = false;
+        let mut vram_slots = 0usize;
+        let mut host_slots = 0usize;
         let mut grown_to = 0usize;
+        let vk_keep_free = margin_held() + (128 << 20);
         for (il, s) in self.slots.iter_mut().enumerate() {
             if c.swa[layer_of(c, il)] || need <= s.cap { continue; }
             let new_cap = grown(need, m.max_ctx);
             grown_to = new_cap;
+            // On Vulkan, keep as many full-attention slots in VRAM as fit above the safety headroom and spill only the
+            // remaining slots to host-visible GTT (instead of spilling all 8 slots when 6-7 fit in VRAM).
+            let slot_bytes = 2 * new_cap * (kwk + kwv);
+            let slot_host = use_host_kv || (is_vk && be.mem_info().is_ok_and(|(free, _)| free < slot_bytes + vk_keep_free));
+            let mut slot_in_host = false;
             // K and V are separate buffers with their own word width; allocate both before swapping so a failure
             // cannot leave K and V with mismatched capacities.
             let mut alloc_one = |bytes: usize| -> Result<Buf> {
-                if use_host_kv {
-                    spilled_host_kv = true;
+                if slot_host || use_host_kv {
+                    slot_in_host = true;
                     be.alloc_host(bytes)
                 } else {
                     match be.alloc(bytes) {
                         Ok(buf) => Ok(buf),
                         Err(_) if is_vk => {
                             use_host_kv = true;
-                            spilled_host_kv = true;
+                            slot_in_host = true;
                             be.alloc_host(bytes)
                         }
                         Err(e) => Err(e),
@@ -749,6 +752,7 @@ impl Device {
             s.v = nv;
             s.cap = new_cap;
             grew_kv = true;
+            if slot_in_host { host_slots += 1; } else { vram_slots += 1; }
         }
         if grew_kv {
             for k in self.verify_graph_keys.drain(..) { be.graph_drop(k)?; }
@@ -758,8 +762,8 @@ impl Device {
                     *k = 0;
                 }
             }
-            if spilled_host_kv {
-                crate::say!("inkling2: grew full-attention KV to {grown_to} rows in host-visible memory (keeping {}/{} expert slabs in VRAM)",
+            if host_slots > 0 {
+                crate::say!("inkling2: grew full-attention KV to {grown_to} rows ({vram_slots} VRAM, {host_slots} host-visible; keeping {}/{} expert slabs in VRAM)",
                     self.slab_layers(), c.n_layer);
             }
         }
@@ -1484,11 +1488,11 @@ impl Device {
             }
             be.put(&[pos0 as i32], &self.scr, ((self.s.pos - o_scr) / 4) as usize)?;
 
-            let short_attn = pos0 + nt <= 288;
+            let attn_splits_full = Self::verify_attn_splits(pos0 + nt, nt, false);
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::hash::DefaultHasher::new();
-                (nt, capture_dspark, argmax_only, short_attn, pf.buf.addr(), pf.logits_buf.addr()).hash(&mut h);
+                (nt, capture_dspark, argmax_only, attn_splits_full, pf.buf.addr(), pf.logits_buf.addr()).hash(&mut h);
                 for sl in &self.slots { sl.k.addr().hash(&mut h); }
                 0x494E_4B56_0000_0000u64 | (h.finish() & 0x0000_FFFF_FFFF_FFFF)
             };
@@ -1814,7 +1818,7 @@ impl Device {
             })?;
             (0, 0, ds.cap, 0)
         };
-        let splits = if pos0 + nt <= 288 { 1 } else { 16 };
+        let splits = Self::verify_attn_splits(pos0 + nt, nt, ml.swa);
         let att_xq = match be.ink_attn_verify(
             p.q, p.r, p.sink, p.og, ds.k.addr(), ds.v.addr(), kc_new, vc_new, l.rel_bias.addr(),
             pf.verify_sc.addr(), p.att, pf.att_xq.addr(),
@@ -1942,6 +1946,20 @@ impl Device {
     /// logits of a plain run are unchanged.
     fn small(be: &dyn Backend, nt: usize, verify: bool) -> bool {
         nt <= if verify && be.name() == "cuda" { 6 } else { VERIFY_MAX }
+    }
+
+    /// Split-K count for `ink_attn_verify`: scales up to 64 splits at deep context inside the existing `verify_sc`
+    /// allocation (`VERIFY_MAX * 16` slots per head = 256, so `nt <= 4` fits up to 64 splits with zero extra VRAM).
+    fn verify_attn_splits(pos_end: usize, nt: usize, swa: bool) -> usize {
+        if pos_end <= 288 { return 1; }
+        let want = if swa || pos_end <= 2048 {
+            16
+        } else if pos_end <= 16384 {
+            32
+        } else {
+            64
+        };
+        want.min((VERIFY_MAX * 16) / nt.max(1)).max(1)
     }
 
     fn proj_n(be: &dyn Backend, w: &GpuTensor, small: bool, nt: usize, x: u64, xq: u64, y: u64, act: i32) -> Result<()> {

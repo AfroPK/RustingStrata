@@ -673,7 +673,7 @@ impl DsparkDrafter {
                 k_out: be.alloc(self.n_layer * k_chunk * kw * 4)?,
                 v_tmp: be.alloc(self.n_layer * k_chunk * kw * 4)?,
                 att: be.alloc(bs * qd * 4)?,
-                attp: be.alloc(bs * nh * ATT_SPLITS * (hd + 2) * 4)?,
+                attp: be.alloc(bs * nh * ATT_SPLITS.max(64) * (hd + 2) * 4)?,
                 attq: be.alloc(xq_bytes(bs, qd))?,
                 mix: be.alloc(bs * n * 4)?,
                 ge: be.alloc(bs * nf * 4)?,
@@ -736,14 +736,18 @@ impl DsparkDrafter {
         let is_vk = be.name() == "vulkan";
         let mut use_host_kv = super::forward::device::ink_kv_host() && is_vk;
         if !use_host_kv && is_vk {
-            let need_bytes = g.layers.len() * new_cap * (rk + rv) + new_cap * rk.max(rv) + (256 << 20);
+            let n_vram_layers = self.layers.iter().filter(|l| !(l.swa && new_cap > 8192)).count();
+            let need_bytes = n_vram_layers * new_cap * (rk + rv) + new_cap * rk.max(rv) + (128 << 20);
             if be.mem_info().is_ok_and(|(free, _)| free < need_bytes) {
                 use_host_kv = true;
             }
         }
-        for gl in &mut g.layers {
+        for (il, gl) in g.layers.iter_mut().enumerate() {
+            // SWA DSpark layers only ever read the last ~1025 rows (~1.2 MB), so past 8K place them in host GTT
+            // to free ~288 MiB of VRAM at 128K for full-attention KV at zero measurable speed cost.
+            let layer_host = use_host_kv || (is_vk && self.layers[il].swa && new_cap > 8192);
             let mut alloc_one = |bytes: usize| -> Result<Buf> {
-                if use_host_kv {
+                if layer_host {
                     be.alloc_host(bytes)
                 } else {
                     match be.alloc(bytes) {
@@ -1014,12 +1018,20 @@ impl DsparkDrafter {
         be.put(&full_steps, &g.step_full, 0)?;
         be.put(&[pos0 as i32, anchor_tok as i32], &g.mk_pos_anchor, 0)?;
 
-        let short_full = pos0 + bs <= 896;
+        let split_tier = if pos0 + bs <= 896 {
+            1usize
+        } else if pos0 + bs <= 4096 {
+            16
+        } else if pos0 + bs <= 16384 {
+            32
+        } else {
+            64
+        };
         let out_short_ptr = g.out_w_short.as_ref().map_or(0u64, |t| t.ptr);
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
-            (count, bs, nv, short_full, short_ids_addr, out_short_ptr, logits_buf_addr, g.cap, g.ctx_cache.addr(), g.layers[0].kc.addr()).hash(&mut h);
+            (count, bs, nv, split_tier, short_ids_addr, out_short_ptr, logits_buf_addr, g.cap, g.ctx_cache.addr(), g.layers[0].kc.addr()).hash(&mut h);
             0x4453_504B_0000_0000u64 | (h.finish() & 0x0000_FFFF_FFFF_FFFF)
         };
         if !g.graph_keys.contains(&key) { g.graph_keys.push(key); }
@@ -1056,7 +1068,7 @@ impl DsparkDrafter {
                     )
                 })?;
                 let win = if l.swa { n_swa + bs } else { 0 };
-                let splits = if short_full { 1 } else { 16 };
+                let splits = if split_tier == 1 { 1 } else if l.swa { 16 } else { split_tier };
                 let attq_used = be.dspark_attn_q(
                     g.q.addr(), gl.kc.addr(), gl.vc.addr(),
                     g.att.addr(), g.attp.addr(), g.step_full.addr(),

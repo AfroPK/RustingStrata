@@ -2083,7 +2083,8 @@ impl Backend for Vk {
             ])?;
             return Ok(Some(xq));
         }
-        self.run("ink_attn_verify", &[0, g as u32], [nkv, splits, nt.div_ceil(4)], &[
+        let (nt_blk, gx) = if nt == 3 && g == 3 && win == 0 && splits >= 32 { (3u32, nkv) } else { (1u32, nkv * nt) };
+        self.run("ink_attn_verify", &[0, g as u32, nt_blk], [gx, splits, 1], &[
             &q, &r, &sink, &kc, &vc, &kc_new, &vc_new, &bias, &sc, &pos_ptr,
             &(pos as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
         ])?;
@@ -2142,7 +2143,8 @@ impl Backend for Vk {
                 return Ok(xq);
             }
             let sp = splits.max(1);
-            self.run("dspark_attn", &[0u32, g as u32], [n_head_kv, sp, 1], &[
+            let (nt_blk, gx) = if bs == 3 && g == 3 && window == 0 && sp >= 32 { (3u32, n_head_kv) } else { (1u32, n_head_kv * bs) };
+            self.run("dspark_attn", &[0u32, g as u32, nt_blk], [gx, sp, 1], &[
                 &q, &kc, &vc, &scratch, &step_full,
                 &(bs as u32), &(n_head as u32), &(n_head_kv as u32), &(window as u32), &scale,
             ])?;
@@ -2499,13 +2501,13 @@ impl Vk {
                 return ("moe_gemv_q8", vec![0, tid, lean_max_nm, compact as u32], r, gx);
             }
         }
-        if matches!(ty, GgmlType::IQ1S | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S)
+        if matches!(ty, GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S)
             && cols == 2304
             && lean_max_nm <= 4
         {
             let tbl_bytes = match ty {
                 GgmlType::IQ2S => 8192usize,
-                GgmlType::IQ2XS | GgmlType::IQ1S => 4096,
+                GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ1M => 4096,
                 GgmlType::IQ3S | GgmlType::IQ2XXS => 2048,
                 GgmlType::IQ3XXS => 1024,
                 _ => 0,
@@ -3122,7 +3124,7 @@ mod tests {
             vk.htod(unsafe { std::slice::from_raw_parts(zero_step.as_ptr().cast::<u8>(), 8) }, &zero_step_b, 0).unwrap();
             vk.kv_store(k_ring_src.addr(), v_ring_src.addr(), kc_ring.addr(), vc_ring.addr(), kw, ring, zero_step_b.addr(), hd).unwrap();
             vk.kv_store(k_src.addr() + (pos0 * kw * 4) as u64, v_src.addr() + (pos0 * kw * 4) as u64, kc_new.addr(), vc_new.addr(), kw, nt, zero_step_b.addr(), hd).unwrap();
-            let sc_b = vk.alloc(nt * nh * 16 * (hd + 2) * 4).unwrap();
+            let sc_b = vk.alloc(nt * nh * 32 * (hd + 2) * 4).unwrap();
             let out_ref = vk.alloc(nt * qd * 4).unwrap();
             let out_got = vk.alloc(nt * qd * 4).unwrap();
             let xq_ref = vk.alloc(nt * qd * 9 / 8).unwrap();
@@ -3131,38 +3133,42 @@ mod tests {
                 (false, kc_full.addr(), vc_full.addr(), 0u64, 0u64, pos0 + nt, 0usize),
                 (true, kc_ring.addr(), vc_ring.addr(), kc_new.addr(), vc_new.addr(), ring, ring),
             ] {
-                vk.ink_attn_verify(
-                    q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_a, vc_a, kn_a, vn_a,
-                    bias_b.addr(), sc_b.addr(), out_ref.addr(), xq_ref.addr(), 0, pos0, nt, nh, nkv, hd, nr, ext, rg, win, 8,
-                ).unwrap().unwrap();
-                vk.ink_attn_verify(
-                    q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_a, vc_a, kn_a, vn_a,
-                    bias_b.addr(), sc_b.addr(), out_got.addr(), xq_got.addr(), 0, pos0, nt, nh, nkv, hd, nr, ext, rg, win, 1,
-                ).unwrap().unwrap();
-                let r = read_f32(&vk, &out_ref, nt * qd);
-                let g = read_f32(&vk, &out_got, nt * qd);
-                let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                assert!(max_diff <= 1e-5, "ink_attn_verify_1p kv={kv_mode} swa={is_swa} max_diff={max_diff}");
-                let mut xqr = vec![0u8; nt * qd * 9 / 8];
-                let mut xqg = vec![0u8; nt * qd * 9 / 8];
-                vk.dtoh(&xq_ref, 0, &mut xqr).unwrap();
-                vk.dtoh(&xq_got, 0, &mut xqg).unwrap();
-                let max_qdiff = xqr[..nt * qd].iter().zip(&xqg[..nt * qd])
-                    .map(|(&a, &b)| ((a as i8) as i32 - (b as i8) as i32).abs()).max().unwrap_or(0);
-                assert!(max_qdiff <= 1, "ink_attn_verify_1p xq kv={kv_mode} swa={is_swa} max_qdiff={max_qdiff}");
+                for &sp in &[8usize, 32usize] {
+                    vk.ink_attn_verify(
+                        q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_a, vc_a, kn_a, vn_a,
+                        bias_b.addr(), sc_b.addr(), out_ref.addr(), xq_ref.addr(), 0, pos0, nt, nh, nkv, hd, nr, ext, rg, win, sp,
+                    ).unwrap().unwrap();
+                    vk.ink_attn_verify(
+                        q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_a, vc_a, kn_a, vn_a,
+                        bias_b.addr(), sc_b.addr(), out_got.addr(), xq_got.addr(), 0, pos0, nt, nh, nkv, hd, nr, ext, rg, win, 1,
+                    ).unwrap().unwrap();
+                    let r = read_f32(&vk, &out_ref, nt * qd);
+                    let g = read_f32(&vk, &out_got, nt * qd);
+                    let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(max_diff <= 1e-5, "ink_attn_verify_1p kv={kv_mode} swa={is_swa} sp={sp} max_diff={max_diff}");
+                    let mut xqr = vec![0u8; nt * qd * 9 / 8];
+                    let mut xqg = vec![0u8; nt * qd * 9 / 8];
+                    vk.dtoh(&xq_ref, 0, &mut xqr).unwrap();
+                    vk.dtoh(&xq_got, 0, &mut xqg).unwrap();
+                    let max_qdiff = xqr[..nt * qd].iter().zip(&xqg[..nt * qd])
+                        .map(|(&a, &b)| ((a as i8) as i32 - (b as i8) as i32).abs()).max().unwrap_or(0);
+                    assert!(max_qdiff <= 1, "ink_attn_verify_1p xq kv={kv_mode} swa={is_swa} sp={sp} max_qdiff={max_qdiff}");
+                }
             }
-            // Also verify DSpark non-causal splits=1 matches splits=4 on Q4 and F16 KV.
+            // Also verify DSpark non-causal splits=1 matches splits=4 (NT_BLK=1) and splits=32 (NT_BLK=3) on Q4 and F16 KV.
             let ds_steps: Vec<i32> = (0..nt).flat_map(|_| [(pos0 + nt - 1) as i32, 0]).collect();
             let ds_step_b = vk.alloc(ds_steps.len() * 4).unwrap();
             vk.htod(unsafe { std::slice::from_raw_parts(ds_steps.as_ptr().cast::<u8>(), ds_steps.len() * 4) }, &ds_step_b, 0).unwrap();
             let scale = 1.0f32 / (hd as f32).sqrt();
             for &win in &[0usize, 128usize] {
-                vk.dspark_attn_q(q_b.addr(), kc_full.addr(), vc_full.addr(), out_ref.addr(), sc_b.addr(), ds_step_b.addr(), nh, nkv, hd, scale, nt, xq_ref.addr(), win, 4).unwrap();
-                vk.dspark_attn_q(q_b.addr(), kc_full.addr(), vc_full.addr(), out_got.addr(), sc_b.addr(), ds_step_b.addr(), nh, nkv, hd, scale, nt, xq_got.addr(), win, 1).unwrap();
-                let r = read_f32(&vk, &out_ref, nt * qd);
-                let g = read_f32(&vk, &out_got, nt * qd);
-                let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                assert!(max_diff <= 1e-5, "dspark_attn_1p kv={kv_mode} win={win} max_diff={max_diff}");
+                for &sp in &[4usize, 32usize] {
+                    vk.dspark_attn_q(q_b.addr(), kc_full.addr(), vc_full.addr(), out_ref.addr(), sc_b.addr(), ds_step_b.addr(), nh, nkv, hd, scale, nt, xq_ref.addr(), win, sp).unwrap();
+                    vk.dspark_attn_q(q_b.addr(), kc_full.addr(), vc_full.addr(), out_got.addr(), sc_b.addr(), ds_step_b.addr(), nh, nkv, hd, scale, nt, xq_got.addr(), win, 1).unwrap();
+                    let r = read_f32(&vk, &out_ref, nt * qd);
+                    let g = read_f32(&vk, &out_got, nt * qd);
+                    let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(max_diff <= 1e-5, "dspark_attn_1p kv={kv_mode} win={win} sp={sp} max_diff={max_diff}");
+                }
             }
         }
     }
@@ -3287,6 +3293,8 @@ mod tests {
             (GgmlType::Q6K,    19usize, 512usize),
             (GgmlType::IQ1S,   19usize, 512usize),
             (GgmlType::IQ1S,   64usize, 2304usize),
+            (GgmlType::IQ1M,   19usize, 512usize),
+            (GgmlType::IQ1M,   64usize, 2304usize),
             (GgmlType::IQ2XXS, 19usize, 512usize),
             (GgmlType::IQ2XXS, 64usize, 2304usize),
             (GgmlType::IQ2XS,  19usize, 512usize),
@@ -3315,6 +3323,13 @@ mod tests {
                         let dm = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.02) + 0.001);
                         blk[0..2].copy_from_slice(&d0.to_le_bytes());
                         blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                    }
+                    GgmlType::IQ1M => {
+                        let bits = d0.to_bits();
+                        blk[49] = (blk[49] & 0x0f) | (((bits & 0x000f) as u8) << 4);
+                        blk[51] = (blk[51] & 0x0f) | ((bits & 0x00f0) as u8);
+                        blk[53] = (blk[53] & 0x0f) | (((bits >> 4) & 0x00f0) as u8);
+                        blk[55] = (blk[55] & 0x0f) | (((bits >> 8) & 0x00f0) as u8);
                     }
                     _ => blk[0..2].copy_from_slice(&d0.to_le_bytes()),
                 }
@@ -3394,9 +3409,9 @@ mod tests {
                     }
                 }
             }
-            // For IQ4_NL & Q2_0 cols=1152 and all 6 IQ* cols=2304, ALSO test moe_gemv_q8 / moe_gemv_iq8 (nm=1 and nm=4 vs gemvq!)
+            // For IQ4_NL & Q2_0 cols=1152 and all 7 IQ* cols=2304, ALSO test moe_gemv_q8 / moe_gemv_iq8 (nm=1 and nm=4 vs gemvq!)
             if (matches!(ty, GgmlType::IQ4NL | GgmlType::Q2_0) && cols == 1152)
-                || (matches!(ty, GgmlType::IQ1S | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S) && cols == 2304)
+                || (matches!(ty, GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S) && cols == 2304)
             {
                 let ids: [i32; 4] = [0, 0, 0, 0];
                 let ids_b = vk.alloc(16).unwrap();
@@ -3446,6 +3461,7 @@ mod tests {
         }
         for &(ty, rows, cols, xg) in &[
             (GgmlType::IQ1S,   2304usize, 2304usize, 8usize),
+            (GgmlType::IQ1M,   2304usize, 2304usize, 8usize),
             (GgmlType::IQ2XXS, 2304usize, 2304usize, 8usize),
             (GgmlType::IQ2XS,  2304usize, 2304usize, 8usize),
             (GgmlType::IQ2S,   2304usize, 2304usize, 8usize),
@@ -3758,7 +3774,7 @@ mod tests {
     fn vulkan_ink_opt_bench() {
         let Ok(vk) = Vk::new_kv(0, 2, 2) else { eprintln!("SKIP: no Vulkan device"); return; };
         let (nt, nh, nkv, hd, nr, ext) = (3usize, 24usize, 8usize, 128usize, 16usize, 1024usize);
-        let (qd, _kw, max_pos) = (nh * hd, nkv * hd, 8192usize);
+        let (qd, _kw, max_pos) = (nh * hd, nkv * hd, 65536usize);
         let row_b = nkv * 72; // q4
         let q_b = vk.alloc(nt * qd * 4).unwrap();
         let r_b = vk.alloc(nt * nh * nr * 4).unwrap();
@@ -3767,7 +3783,7 @@ mod tests {
         let bias_b = vk.alloc(ext * nr * 4).unwrap();
         let kc_b = vk.alloc((max_pos + nt) * row_b).unwrap();
         let vc_b = vk.alloc((max_pos + nt) * row_b).unwrap();
-        let sc_b = vk.alloc(nt * nh * 16 * (hd + 2) * 4).unwrap();
+        let sc_b = vk.alloc(nt * nh * 128 * (hd + 2) * 4).unwrap();
         let out_b = vk.alloc(nt * qd * 4).unwrap();
         let xq_b = vk.alloc(nt * qd * 9 / 8).unwrap();
         let step_b = vk.alloc(2 * nt * 4).unwrap();
@@ -3783,8 +3799,8 @@ mod tests {
         vk.sync().unwrap();
 
         eprintln!("=== ink_attn_verify (q4 KV, nt=3, nh=24, nkv=8, nr=16, ext=1024) ===");
-        for &pos in &[64usize, 256, 420, 1024, 7723] {
-            let mut line = format!("pos={pos:4}:");
+        for &pos in &[64usize, 256, 1024, 7723, 30000, 60000] {
+            let mut line = format!("pos={pos:5}:");
             if pos <= 2048 {
                 for &(lbl, gqa, gx) in &[("1p_h", 0u32, nh), ("1p_gqa", 1u32, nkv)] {
                     for _ in 0..10 {
@@ -3807,29 +3823,29 @@ mod tests {
                     line.push_str(&format!(" {lbl}={:5.1}us", t0.elapsed().as_secs_f64() * 1e6 / 100.0));
                 }
             }
-            for &sp in &[5usize, 8, 16] {
+            for &sp in &[16usize, 32, 64, 128] {
                 for _ in 0..5 {
                     vk.ink_attn_verify(q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_b.addr(), vc_b.addr(), 0, 0, bias_b.addr(), sc_b.addr(), out_b.addr(), xq_b.addr(), 0, pos, nt, nh, nkv, hd, nr, ext, max_pos + nt, 0, sp).unwrap();
                 }
                 vk.sync().unwrap();
-                let iters = 100usize;
+                let iters = if pos >= 30000 { 40usize } else { 100usize };
                 let t0 = std::time::Instant::now();
                 for _ in 0..iters {
                     vk.ink_attn_verify(q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_b.addr(), vc_b.addr(), 0, 0, bias_b.addr(), sc_b.addr(), out_b.addr(), xq_b.addr(), 0, pos, nt, nh, nkv, hd, nr, ext, max_pos + nt, 0, sp).unwrap();
                 }
                 vk.sync().unwrap();
                 let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-                line.push_str(&format!(" sp{sp}={us:5.1}us"));
+                line.push_str(&format!(" sp{sp}={us:6.1}us"));
             }
             eprintln!("{line}");
         }
 
         eprintln!("=== dspark_attn_q (q4 KV, bs=3, nh=24, nkv=8) ===");
         let scale = 1.0f32 / (hd as f32).sqrt();
-        for &pos in &[64usize, 420, 1024, 7723] {
+        for &pos in &[64usize, 1024, 7723, 30000, 60000] {
             let steps: Vec<i32> = (0..nt).flat_map(|_| [(pos + nt - 1) as i32, 0]).collect();
             vk.htod(unsafe { std::slice::from_raw_parts(steps.as_ptr().cast::<u8>(), steps.len() * 4) }, &step_b, 0).unwrap();
-            let mut line = format!("pos={pos:4}:");
+            let mut line = format!("pos={pos:5}:");
             for &(lbl, gqa, gx) in &[("1p_h", 0u32, nh), ("1p_gqa", 1u32, nkv)] {
                 if pos > 2048 { continue; }
                 let z = 0u64;
@@ -3850,19 +3866,19 @@ mod tests {
                 vk.sync().unwrap();
                 line.push_str(&format!(" {lbl}={:5.1}us", t0.elapsed().as_secs_f64() * 1e6 / 100.0));
             }
-            for &sp in &[4usize, 8, 16] {
+            for &sp in &[16usize, 32, 64, 128] {
                 for _ in 0..5 {
                     vk.dspark_attn_q(q_b.addr(), kc_b.addr(), vc_b.addr(), out_b.addr(), sc_b.addr(), step_b.addr(), nh, nkv, hd, scale, nt, xq_b.addr(), 0, sp).unwrap();
                 }
                 vk.sync().unwrap();
-                let iters = 100usize;
+                let iters = if pos >= 30000 { 40usize } else { 100usize };
                 let t0 = std::time::Instant::now();
                 for _ in 0..iters {
                     vk.dspark_attn_q(q_b.addr(), kc_b.addr(), vc_b.addr(), out_b.addr(), sc_b.addr(), step_b.addr(), nh, nkv, hd, scale, nt, xq_b.addr(), 0, sp).unwrap();
                 }
                 vk.sync().unwrap();
                 let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-                line.push_str(&format!(" sp{sp}={us:5.1}us"));
+                line.push_str(&format!(" sp{sp}={us:6.1}us"));
             }
             eprintln!("{line}");
         }
