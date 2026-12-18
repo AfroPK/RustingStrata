@@ -278,13 +278,20 @@ fn room(d: &mut dev::Dev, need: usize) {
 /// `prepare` keeps. The pool leaves this much (or `--vram-margin`, whichever is larger) free, so the K/V growth of a 16k
 /// prompt finds the room it needs instead of dropping the pool, and the prompt scratch is allocated once instead of
 /// being halved to 256 rows (`prefill_rows`).
+/// `STRATA_KV_HOST=1`: place Inkling 2's growing full-attention KV slots in host-visible GTT memory on Vulkan,
+/// keeping all 24/24 expert slabs and 40/48 SWA rings in VRAM so 128K+ contexts run without slab eviction.
+pub(crate) fn ink_kv_host() -> bool {
+    std::env::var("STRATA_KV_HOST").is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
 fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt: usize, vocab_rows: usize, rank: usize) -> usize {
     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
     let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw, c.head_dim);
     if be.name() == "vulkan" {
         // Vulkan command buffers take < 4 MiB (not a 512 MiB CUDA graph), `Scratch` and initial KV rows are already
         // allocated before the slab loop, and `prepare` grows KV one buffer at a time.
-        kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false) + (192 << 20)
+        let kv_vram = if ink_kv_host() { 0 } else { kv(rows) };
+        kv_vram + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false) + (192 << 20)
     } else {
         2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
             + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
@@ -395,7 +402,8 @@ impl Device {
             }) {
                 decline(&format!("layer {ip} weight {name} is not in VRAM")); return None;
             }
-            let rows: usize = (0..c.n_slot()).map(|il| if c.swa[layer_of(c, il)] { c.n_swa } else { full }).sum();
+            let kv_host = ink_kv_host() && d.parts[0].be.name() == "vulkan";
+            let rows: usize = (0..c.n_slot()).map(|il| if c.swa[layer_of(c, il)] { c.n_swa } else if kv_host { 0 } else { full }).sum();
             let kv_bytes = 2 * rows * d.parts[0].be.kv_row_words(kw, c.head_dim);
             room(&mut d, kv_bytes + sc_bytes(c, full) + Scratch::at(0, c, rank, m.output.rows).end as usize + (512 << 20));
         }
@@ -420,9 +428,22 @@ impl Device {
                     Ok(DLoop { msg_query: up(be, &l.msg_query)?, down: half(&l.down)?, gain: half(&l.gain)?, forget: half(&l.forget)? })
                 }).collect::<Result<Vec<_>>>()?;
                 let (kwk, kwv) = (be.kv_words(kw, c.head_dim), be.kv_words_v(kw, c.head_dim));
+                let kv_host = ink_kv_host() && be.name() == "vulkan";
                 let slots = (0..c.n_slot()).map(|il| {
-                    let rows = if c.swa[layer_of(c, il)] { c.n_swa } else { full };
-                    Ok(DSlot { k: be.alloc(2 * rows * kwk)?, v: be.alloc(2 * rows * kwv)?, hist: be.zeros::<f32>(hists(c).1)?, cap: rows })
+                    let is_swa = c.swa[layer_of(c, il)];
+                    let rows = if is_swa { c.n_swa } else { full };
+                    let alloc_kv = |bytes: usize| -> Result<Buf> {
+                        if !is_swa && kv_host {
+                            be.alloc_host(bytes)
+                        } else {
+                            match be.alloc(bytes) {
+                                Ok(b) => Ok(b),
+                                Err(_) if !is_swa && be.name() == "vulkan" => be.alloc_host(bytes),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+                    Ok(DSlot { k: alloc_kv(2 * rows * kwk)?, v: alloc_kv(2 * rows * kwv)?, hist: be.zeros::<f32>(hists(c).1)?, cap: rows })
                 }).collect::<Result<Vec<_>>>()?;
                 let sc_buf = be.alloc(sc_bytes(c, (pos + 1).max(64)))?;
                 let (out_query, out_norm, scr) = (up(be, &m.out_query)?, up(be, &m.out_norm)?, be.alloc(Scratch::at(0, c, rank, m.output.rows).end as usize)?);
@@ -634,12 +655,14 @@ impl Device {
         // The pooled layers, when the pool went for the K/V rows: it comes back smaller once they are in.
         let mut rebuild: Option<Vec<usize>> = None;
         let (kwk, kwv) = (d.parts[0].be.kv_words(kw, c.head_dim), d.parts[0].be.kv_words_v(kw, c.head_dim));
+        let is_vk = d.parts[0].be.name() == "vulkan";
+        let mut use_host_kv = ink_kv_host() && is_vk;
         let full_cap = self.slots.iter().enumerate().find(|&(il, _)| !c.swa[layer_of(c, il)]).map(|(_, s)| s.cap);
-        if let Some(cap) = full_cap && need > cap {
+        if let Some(cap) = full_cap && need > cap && !use_host_kv {
             let new_cap = grown(need, m.max_ctx);
             let n = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-            let pad = if d.parts[0].be.name() == "vulkan" { 128 << 20 } else { 512 << 20 };
-            let bytes = if d.parts[0].be.name() == "vulkan" {
+            let pad = if is_vk { 128 << 20 } else { 512 << 20 };
+            let bytes = if is_vk {
                 n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + pad
             } else {
                 2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + pad
@@ -647,37 +670,35 @@ impl Device {
             room(&mut d, bytes);
             // Free above the margin, as `room` counts it: the backend refuses what would cut into the margin.
             let bytes = bytes + margin_held();
-            // The expert cache was not enough: whole layers of experts go, the last loaded first. Their experts
-            // then run through the expert cache or on the CPU, which costs less than a model without its device state.
+            // The expert cache was not enough: on Vulkan keep all expert slabs in VRAM and spill only the 8 growing
+            // full-attention KV slots to host-visible GTT; on other backends evict whole expert slabs.
             let free = |d: &dev::Dev| d.parts[0].be.mem_info().map_or(0, |m| m.0);
             if free(&d) < bytes {
-                d.parts[0].be.sync()?;
-                rebuild = self.pool.as_ref().map(|p| p.layers.iter().enumerate().filter_map(|(ip, l)| l.as_ref().map(|_| ip)).collect());
-                // Counted here: the driver may report the freed bytes late.
-                let mut short = bytes - free(&d);
-                // The expert pool goes first: its layers then run like the other layers without a slab. The budget
-                // falls by what the K/V rows need, so the expert cache can use the rest of the pool's room.
-                // `unpin_all` runs here, while the device is held: the pool's `Drop` cannot take the lock and would
-                // leave the slots pinned to VRAM that is freed a moment later. The bytes are counted from the pool's
-                // own slots, not from `mem_info` after the drop: the driver may report freed VRAM late (as the count
-                // above notes), and a late report made the layer loop below take expert layers it did not need to.
-                if let Some(mut p) = self.pool.take() {
-                    let got = p.unpin_all(&mut d);
-                    let freed = got.min(short);
-                    d.parts[0].budget = d.parts[0].budget.saturating_sub(freed);
-                    short -= freed;
-                    drop(p);
-                    // The pooled layers have no experts on the device now: `step_fast` would skip their FFN.
-                    self.all_full = false;
-                }
-                let order: Vec<usize> = (c.loop_start..c.loop_end).chain(0..c.loop_start).chain(c.loop_end..c.n_layer).collect();
-                for &ip in order.iter().rev() {
-                    if short == 0 { break; }
-                    if let Some(fe) = self.layers[ip].full_exps.take() {
-                        // The budget falls too, so the expert cache does not take the room back.
-                        d.parts[0].budget = d.parts[0].budget.saturating_sub(fe.gu.len() + fe.dn.len());
-                        short = short.saturating_sub(fe.gu.len() + fe.dn.len());
+                if is_vk {
+                    use_host_kv = true;
+                } else {
+                    d.parts[0].be.sync()?;
+                    rebuild = self.pool.as_ref().map(|p| p.layers.iter().enumerate().filter_map(|(ip, l)| l.as_ref().map(|_| ip)).collect());
+                    // Counted here: the driver may report the freed bytes late.
+                    let mut short = bytes - free(&d);
+                    if let Some(mut p) = self.pool.take() {
+                        let got = p.unpin_all(&mut d);
+                        let freed = got.min(short);
+                        d.parts[0].budget = d.parts[0].budget.saturating_sub(freed);
+                        short -= freed;
+                        drop(p);
+                        // The pooled layers have no experts on the device now: `step_fast` would skip their FFN.
                         self.all_full = false;
+                    }
+                    let order: Vec<usize> = (c.loop_start..c.loop_end).chain(0..c.loop_start).chain(c.loop_end..c.n_layer).collect();
+                    for &ip in order.iter().rev() {
+                        if short == 0 { break; }
+                        if let Some(fe) = self.layers[ip].full_exps.take() {
+                            // The budget falls too, so the expert cache does not take the room back.
+                            d.parts[0].budget = d.parts[0].budget.saturating_sub(fe.gu.len() + fe.dn.len());
+                            short = short.saturating_sub(fe.gu.len() + fe.dn.len());
+                            self.all_full = false;
+                        }
                     }
                 }
             }
@@ -687,15 +708,36 @@ impl Device {
         let need_sc = sc_bytes(c, full_cap.map_or(need, |cap| if need > cap { grown(need, m.max_ctx) } else { cap }));
         if self.sc_buf.len() < need_sc {
             be.sync()?;
-            self.sc_buf = be.alloc(need_sc)?;
+            self.sc_buf = match be.alloc(need_sc) {
+                Ok(buf) => buf,
+                Err(_) if is_vk => be.alloc_host(need_sc)?,
+                Err(e) => return Err(e),
+            };
         }
         let mut grew_kv = false;
+        let mut spilled_host_kv = false;
+        let mut grown_to = 0usize;
         for (il, s) in self.slots.iter_mut().enumerate() {
             if c.swa[layer_of(c, il)] || need <= s.cap { continue; }
             let new_cap = grown(need, m.max_ctx);
+            grown_to = new_cap;
             // K and V are separate buffers with their own word width; sizing both with their sum doubles f16.
             for (b, words) in [(&mut s.k, kwk), (&mut s.v, kwv)] {
-                let new = be.alloc(2 * new_cap * words)?;
+                let bytes = 2 * new_cap * words;
+                let new = if use_host_kv {
+                    spilled_host_kv = true;
+                    be.alloc_host(bytes)?
+                } else {
+                    match be.alloc(bytes) {
+                        Ok(buf) => buf,
+                        Err(_) if is_vk => {
+                            use_host_kv = true;
+                            spilled_host_kv = true;
+                            be.alloc_host(bytes)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
                 be.dtod(b, 0, &new, 0, b.len())?;
                 be.sync()?;  // the copy reads the buffer that `*b = new` frees
                 *b = new;
@@ -705,6 +747,16 @@ impl Device {
         }
         if grew_kv {
             for k in self.verify_graph_keys.drain(..) { be.graph_drop(k)?; }
+            for k in &mut self.graph_keys {
+                if *k != 0 {
+                    be.graph_drop(*k)?;
+                    *k = 0;
+                }
+            }
+            if spilled_host_kv {
+                crate::say!("inkling2: grew full-attention KV to {grown_to} rows in host-visible memory (keeping {}/{} expert slabs in VRAM)",
+                    self.slab_layers(), c.n_layer);
+            }
         }
         if let Some(need) = rebuild.filter(|n| !n.is_empty()) {
             // The rows are in: the pool leaves room for the scratch only, and the next growth rebuilds it again.

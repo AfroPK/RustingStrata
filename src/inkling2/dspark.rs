@@ -537,6 +537,19 @@ impl DsparkDrafter {
                 let src = if per_pos_mask { &self.mask_embd[(i - 1) * n..i * n] } else { &self.mask_embd[..n] };
                 mask_flat.extend_from_slice(src);
             }
+            let is_vk = be.name() == "vulkan";
+            let kv_host = super::forward::device::ink_kv_host() && is_vk;
+            let alloc_kv = |bytes: usize| -> Result<Buf> {
+                if kv_host {
+                    be.alloc_host(bytes)
+                } else {
+                    match be.alloc(bytes) {
+                        Ok(b) => Ok(b),
+                        Err(_) if is_vk => be.alloc_host(bytes),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
             let mut layers = Vec::with_capacity(self.n_layer);
             for l in &self.layers {
                 layers.push(DsparkGpuLayer {
@@ -545,8 +558,8 @@ impl DsparkDrafter {
                     attn_q_norm: up(&l.attn_q_norm)?,
                     attn_k_norm: up(&l.attn_k_norm)?,
                     ffn_norm: up(&l.ffn_norm)?,
-                    kc: be.alloc(2 * cap * kwk)?,
-                    vc: be.alloc(2 * cap * kwv)?,
+                    kc: alloc_kv(2 * cap * kwk)?,
+                    vc: alloc_kv(2 * cap * kwv)?,
                 });
             }
             // Committed context cache + markov_w1 live in pinned host RAM (0 MiB VRAM) with GPU device pointers.
@@ -710,15 +723,35 @@ impl DsparkDrafter {
         let (rk, rv) = (2 * be.kv_words(kw, hd), 2 * be.kv_words_v(kw, hd));
         be.sync()?;
         for key in g.graph_keys.drain(..) { be.graph_drop(key)?; }
-        for gl in &mut g.layers {
-            let nk = be.alloc(new_cap * rk)?;
-            let nv = be.alloc(new_cap * rv)?;
-            if self.kv_len > 0 {
-                be.dtod(&gl.kc, 0, &nk, 0, self.kv_len * rk)?;
-                be.dtod(&gl.vc, 0, &nv, 0, self.kv_len * rv)?;
+        let is_vk = be.name() == "vulkan";
+        let mut use_host_kv = super::forward::device::ink_kv_host() && is_vk;
+        if !use_host_kv && is_vk {
+            let need_bytes = g.layers.len() * new_cap * (rk + rv) + (128 << 20);
+            if be.mem_info().is_ok_and(|(free, _)| free < need_bytes) {
+                use_host_kv = true;
             }
-            gl.kc = nk;
-            gl.vc = nv;
+        }
+        for gl in &mut g.layers {
+            for (buf, row_b) in [(&mut gl.kc, rk), (&mut gl.vc, rv)] {
+                let bytes = new_cap * row_b;
+                let nb = if use_host_kv {
+                    be.alloc_host(bytes)?
+                } else {
+                    match be.alloc(bytes) {
+                        Ok(b) => b,
+                        Err(_) if is_vk => {
+                            use_host_kv = true;
+                            be.alloc_host(bytes)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                if self.kv_len > 0 {
+                    be.dtod(buf, 0, &nb, 0, self.kv_len * row_b)?;
+                    be.sync()?;
+                }
+                *buf = nb;
+            }
         }
         let nctx = be.alloc_host(new_cap * n * 4)?;
         if self.kv_len > 0 {

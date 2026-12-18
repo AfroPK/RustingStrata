@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 
-mod device;
+pub(super) mod device;
 mod pool;
 mod worker;
 

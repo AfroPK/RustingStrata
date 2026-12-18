@@ -64,6 +64,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
+    ("ink_attn_prefill_tile", include_bytes!("spv/ink_attn_prefill_tile.spv")),
     ("ink_attn_verify", include_bytes!("spv/ink_attn_verify.spv")),
     ("ink_attn_verify_1p", include_bytes!("spv/ink_attn_verify_1p.spv")),
     ("ink_attn_verify_merge", include_bytes!("spv/ink_attn_verify_merge.spv")),
@@ -1996,15 +1997,30 @@ impl Backend for Vk {
         // independent, so the output is the same. kc_new reads rows relative to pos, so SWA chunks stay whole (their
         // window bounds them anyway). STRATA_VK_ATTN_BUDGET overrides the pairs per slice, 0 turns slicing off.
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 25);
-        let per_slice = if budget == 0 || kc_new != 0 { nt } else { (budget / pos.saturating_add(nt).max(1)).max(1).min(nt) };
+        let tile_ok = hd == 128 && nkv > 0 && nh % nkv == 0 && (1..=4).contains(&(nh / nkv))
+            && self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4;
+        let per_slice = if budget == 0 || kc_new != 0 {
+            nt
+        } else {
+            let s = (budget / pos.saturating_add(nt).max(1)).max(if tile_ok { 32 } else { 1 }).min(nt);
+            if tile_ok && s < nt && s > 32 { (s / 32) * 32 } else { s }
+        };
         let sliced = per_slice < nt;
         for t0 in (0..nt.max(1)).step_by(per_slice.max(1)) {
             let n = per_slice.min(nt - t0);
             let f = |base: u64, w: usize| base + (4 * t0 * w) as u64;
-            self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[
-                &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd), &0u64,
-                &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
-            ])?;
+            if tile_ok && n >= 8 {
+                let g = (nh / nkv) as u32;
+                self.run("ink_attn_prefill_tile", &[0, g], [n.div_ceil(32), nkv, 1], &[
+                    &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd), &0u64,
+                    &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+                ])?;
+            } else {
+                self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[
+                    &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd), &0u64,
+                    &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+                ])?;
+            }
             if sliced {
                 let mut st = self.0.st();
                 self.0.submit(&mut st, None, false)?;
@@ -3147,6 +3163,99 @@ mod tests {
                 let g = read_f32(&vk, &out_got, nt * qd);
                 let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 assert!(max_diff <= 1e-5, "dspark_attn_1p kv={kv_mode} win={win} max_diff={max_diff}");
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_ink_attn_prefill_tile_matches_ref() {
+        let mut s = 0x51a7_c0de_1234_9876u64;
+        let next = |s: &mut u64| -> u64 { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; *s };
+        let rand_f32 = |s: &mut u64, n: usize, sc: f32| -> Vec<f32> {
+            (0..n).map(|_| ((next(s) % 10001) as f32 / 5000.0 - 1.0) * sc).collect()
+        };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; n * 4];
+            vk.dtoh(b, 0, &mut raw).unwrap();
+            raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        // Test f16 (0), q4 (2), q2 (3) across both full context (pos > ext -> exercises no_rel + rel paths) and SWA with kc_new.
+        for &(kv_mode, row_b_per_head) in &[(0u32, 256usize), (2u32, 72usize), (3u32, 48usize)] {
+            let Ok(vk) = Vk::new_kv(0, kv_mode, kv_mode) else { eprintln!("SKIP: no Vulkan device"); return; };
+            let (nh, nkv, hd, nr, ext, ring) = (24usize, 8usize, 128usize, 16usize, 128usize, 256usize);
+            let (pos0, nt) = (320usize, 73usize); // non-multiple-of-32 nt, pos0 > ext
+            let qd = nh * hd;
+            let row_b = nkv * row_b_per_head;
+            let q_v = rand_f32(&mut s, nt * qd, 0.5);
+            let r_v = rand_f32(&mut s, nt * nh * nr, 0.4);
+            let sink_v = rand_f32(&mut s, nt * nh, 0.3);
+            let gate_v = rand_f32(&mut s, nt * qd, 1.0);
+            let bias_v = rand_f32(&mut s, ext * nr, 0.2);
+            let mut rand_kv = |rows: usize| -> Vec<u8> {
+                let mut v = vec![0u8; rows * row_b];
+                for r in 0..rows {
+                    for kh in 0..nkv {
+                        let base = r * row_b + kh * row_b_per_head;
+                        if kv_mode == 0 {
+                            for i in 0..hd {
+                                let h = half::f16::from_f32(((next(&mut s) % 1001) as f32 / 500.0 - 1.0) * 0.5).to_le_bytes();
+                                v[base + 2 * i] = h[0];
+                                v[base + 2 * i + 1] = h[1];
+                            }
+                        } else if kv_mode == 2 {
+                            for i in 0..64 { v[base + i] = (next(&mut s) & 0xff) as u8; }
+                            for g in 0..4 {
+                                let d = half::f16::from_f32(0.05 + (next(&mut s) % 10) as f32 * 0.01).to_le_bytes();
+                                v[base + 64 + 2 * g] = d[0];
+                                v[base + 64 + 2 * g + 1] = d[1];
+                            }
+                        } else {
+                            // q2: 32 bytes packed 2-bit quants + 4 f16 scales + 4 f16 mins = 48 bytes
+                            for i in 0..32 { v[base + i] = (next(&mut s) & 0xff) as u8; }
+                            for g in 0..4 {
+                                let d = half::f16::from_f32(0.05 + (next(&mut s) % 10) as f32 * 0.01).to_le_bytes();
+                                let mn = half::f16::from_f32(-0.1 + (next(&mut s) % 10) as f32 * 0.02).to_le_bytes();
+                                v[base + 32 + 2 * g] = d[0];
+                                v[base + 32 + 2 * g + 1] = d[1];
+                                v[base + 40 + 2 * g] = mn[0];
+                                v[base + 40 + 2 * g + 1] = mn[1];
+                            }
+                        }
+                    }
+                }
+                v
+            };
+            let up = |bytes: &[u8]| -> Buf { let b = vk.alloc(bytes.len()).unwrap(); vk.htod(bytes, &b, 0).unwrap(); b };
+            let q_b = up(to_bytes(&q_v));
+            let r_b = up(to_bytes(&r_v));
+            let sink_b = up(to_bytes(&sink_v));
+            let gate_b = up(to_bytes(&gate_v));
+            let bias_b = up(to_bytes(&bias_v));
+            let kc_full = up(&rand_kv(pos0 + nt));
+            let vc_full = up(&rand_kv(pos0 + nt));
+            let kc_ring = up(&rand_kv(ring));
+            let vc_ring = up(&rand_kv(ring));
+            let kc_new = up(&rand_kv(nt));
+            let vc_new = up(&rand_kv(nt));
+            let out_ref = vk.alloc(nt * qd * 4).unwrap();
+            let out_got = vk.alloc(nt * qd * 4).unwrap();
+            for &(is_swa, kc_a, vc_a, kn_a, vn_a, rg, win) in &[
+                (false, kc_full.addr(), vc_full.addr(), 0u64, 0u64, pos0 + nt, 0usize),
+                (true, kc_ring.addr(), vc_ring.addr(), kc_new.addr(), vc_new.addr(), ring, ring),
+            ] {
+                vk.run("ink_attn_prefill", &[0, (hd / 32) as u32], [nt.div_ceil(4), nh, 1], &[
+                    &q_b.addr(), &r_b.addr(), &sink_b.addr(), &gate_b.addr(), &kc_a, &vc_a, &kn_a, &vn_a, &bias_b.addr(), &out_ref.addr(), &0u64,
+                    &(pos0 as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(rg as u32), &(win as u32),
+                ]).unwrap();
+                vk.ink_attn_prefill(
+                    q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_a, vc_a, kn_a, vn_a,
+                    bias_b.addr(), out_got.addr(), pos0, nt, nh, nkv, hd, nr, ext, rg, win,
+                ).unwrap();
+                let r = read_f32(&vk, &out_ref, nt * qd);
+                let g = read_f32(&vk, &out_got, nt * qd);
+                let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_diff <= 1e-4, "ink_attn_prefill_tile kv={kv_mode} swa={is_swa} max_diff={max_diff}");
             }
         }
     }
