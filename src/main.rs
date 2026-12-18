@@ -3535,6 +3535,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
                 let mut c = match conn { Ok(c) => c, Err(e) => { say!("request {i}: {e:#}"); continue } };
+                let _ = c.set_nodelay(true);
                 // The peer of a connection that fails before its request is read: a probe or a scanner, not the
                 // client, and `netstat -ano` maps the port to the process that opened it.
                 let peer = c.peer_addr().map(|p| p.to_string()).unwrap_or_else(|_| "?".into());

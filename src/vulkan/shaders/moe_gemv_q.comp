@@ -13,6 +13,8 @@ layout(local_size_x = 256) in;
 
 layout(push_constant) uniform P { U8 w; I32 ids; U32 xq; F32 y; uint64_t stride; uint64_t w2; uint64_t y2; uint rows; uint cols; uint xg; uint ntok; uint rpw; } p;
 layout(constant_id = 5) const uint MAX_NM = 1;
+// COMPACT: 1 when gl_WorkGroupID.y indexes compacted unique experts (ids[k] = expert, w2 = U32 masks ptr).
+layout(constant_id = 6) const uint COMPACT = 0;
 
 shared uint s_slots[18];
 shared uint s_nm;
@@ -21,10 +23,10 @@ shared bool s_dup;
 void sb_step(U8 w, F32 xd, uint row, uint lane, uint t, uint s, bool full, inout precise float acc) {
     uint lo, hi; float d, m;
     qw_sb(w, row * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
-    uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
-    int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
-    int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
-    float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
+    uvec2 xv = U32x2(uint64_t(p.xq)).v[(t * p.cols + s * 256u) / 8u + lane];
+    int dot = dotPacked4x8EXT(int(lo), int(xv.x)) + dotPacked4x8EXT(int(hi), int(xv.y));
+    int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(xv.x)) + dotPacked4x8EXT(0x01010101, int(xv.y))) : 0;
+    float dx = xd.v[(t * p.cols + s * 256u) / 32u + (lane >> 2u)];
     acc = fma(d * dx, float(dot), acc);
     if (MIN) acc = fma(-(m * dx), float(sx), acc);  // types with a min
 }
@@ -32,13 +34,14 @@ void sb_step(U8 w, F32 xd, uint row, uint lane, uint t, uint s, bool full, inout
 void sb_step_multi(U8 w, F32 xd, uint row, uint lane, uint nm, uint t_reg[MAX_NM], uint s, bool full, inout precise float acc[MAX_NM]) {
     uint lo, hi; float d, m;
     qw_sb(w, row * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
+    U32x2 xq2 = U32x2(uint64_t(p.xq));
     [[unroll]] for (uint u = 0; u < MAX_NM; u++) {
         if (u < nm) {
             uint t = t_reg[u];
-            uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
-            int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
-            int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
-            float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
+            uvec2 xv = xq2.v[(t * p.cols + s * 256u) / 8u + lane];
+            int dot = dotPacked4x8EXT(int(lo), int(xv.x)) + dotPacked4x8EXT(int(hi), int(xv.y));
+            int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(xv.x)) + dotPacked4x8EXT(0x01010101, int(xv.y))) : 0;
+            float dx = xd.v[(t * p.cols + s * 256u) / 32u + (lane >> 2u)];
             acc[u] = fma(d * dx, float(dot), acc[u]);
             if (MIN) acc[u] = fma(-(m * dx), float(sx), acc[u]);
         }
@@ -48,13 +51,14 @@ void sb_step_multi(U8 w, F32 xd, uint row, uint lane, uint nm, uint t_reg[MAX_NM
 void sb_step_4(U8 w, F32 xd, uint row, uint lane, uint nm, uint t_reg[4], uint s, bool full, inout precise float acc[4]) {
     uint lo, hi; float d, m;
     qw_sb(w, row * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
+    U32x2 xq2 = U32x2(uint64_t(p.xq));
     [[unroll]] for (uint u = 0; u < 4; u++) {
         if (u < nm) {
             uint t = t_reg[u];
-            uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
-            int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
-            int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
-            float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
+            uvec2 xv = xq2.v[(t * p.cols + s * 256u) / 8u + lane];
+            int dot = dotPacked4x8EXT(int(lo), int(xv.x)) + dotPacked4x8EXT(int(hi), int(xv.y));
+            int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(xv.x)) + dotPacked4x8EXT(0x01010101, int(xv.y))) : 0;
+            float dx = xd.v[(t * p.cols + s * 256u) / 32u + (lane >> 2u)];
             acc[u] = fma(d * dx, float(dot), acc[u]);
             if (MIN) acc[u] = fma(-(m * dx), float(sx), acc[u]);
         }
@@ -66,31 +70,17 @@ void main() {
     int e = p.ids.v[k];
     if (e < 0) return;  // the whole workgroup
     uint nm = 1;
-    if (MAX_NM > 1u && nslots > 8u && nslots <= 32u) {
-        // Fast 1-barrier ballot dedup for decode/speculative verify (nslots <= 32): zero atomics.
-        uint tid = gl_LocalInvocationID.x;
-        if (gl_SubgroupID == 0u) {
-            bool hit = tid < nslots && p.ids.v[tid] == e;
-            uint mask = subgroupBallot(hit).x;
-            if (tid == 0u) {
-                uint earlier = k > 0u ? (mask & ((1u << k) - 1u)) : 0u;
-                if (earlier != 0u) {
-                    s_dup = true;
-                } else {
-                    s_dup = false;
-                    uint cnt = 0u, rem = mask;
-                    while (rem != 0u && cnt < MAX_NM) {
-                        uint idx = findLSB(rem);
-                        s_slots[cnt++] = idx;
-                        rem &= rem - 1u;
-                    }
-                    s_nm = cnt;
-                }
-            }
-        }
-        barrier();
-        if (s_dup) return;
-        nm = s_nm;
+    uint bmask = 0u;
+    if (COMPACT != 0u) {
+        bmask = U32(p.w2).v[k];
+        nm = min(uint(bitCount(bmask)), MAX_NM);
+    } else if (MAX_NM > 1u && nslots > 8u && nslots <= 32u) {
+        // Barrier-free per-warp ballot dedup (nslots <= 32): duplicate WGs exit immediately with zero LDS or barriers.
+        bool hit = lane < nslots && p.ids.v[lane] == e;
+        bmask = subgroupBallot(hit).x;
+        uint earlier = k > 0u ? (bmask & ((1u << k) - 1u)) : 0u;
+        if (earlier != 0u) return;
+        nm = min(uint(bitCount(bmask)), MAX_NM);
     } else if (MAX_NM > 1u && nslots > 32u && nslots <= 256u) {
         uint tid = gl_LocalInvocationID.x;
         if (tid == 0u) { s_nm = 0u; s_dup = false; }
@@ -108,10 +98,11 @@ void main() {
         nm = min(s_nm, MAX_NM);
     }
     load_tables();
-    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride + gl_WorkGroupID.z * p.w2);
-    F32 y = F32(uint64_t(p.y) + gl_WorkGroupID.z * p.y2);
+    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride + (COMPACT != 0u ? 0ul : gl_WorkGroupID.z * p.w2));
+    F32 y = F32(uint64_t(p.y) + (COMPACT != 0u ? 0ul : gl_WorkGroupID.z * p.y2));
     F32 xd = F32(uint64_t(p.xq) + p.ntok * p.cols);
-    uint t = k / p.xg, nsb = p.cols >> 8, r0 = gl_WorkGroupID.x * 8 * p.rpw, r1 = min(p.rows, r0 + 8 * p.rpw);
+    uint slot0 = (COMPACT != 0u) ? uint(findLSB(bmask)) : k;
+    uint t = slot0 / p.xg, nsb = p.cols >> 8, r0 = gl_WorkGroupID.x * 8 * p.rpw, r1 = min(p.rows, r0 + 8 * p.rpw);
     if (MAX_NM <= 1u || nm <= 1u) {
         if (nsb == 2u && (p.cols & 255u) == 0u) {
             uint o0 = (t * p.cols) / 4u + lane * 2u;
@@ -132,7 +123,7 @@ void main() {
                 acc = fma(d * dx1, float(dotPacked4x8EXT(int(lo), int(a1)) + dotPacked4x8EXT(int(hi), int(c1))), acc);
                 if (MIN) acc = fma(-(m * dx1), float(sx1), acc);
                 acc = warp_sum(acc);
-                if (lane == 0u) y.v[k * p.rows + row] = acc;
+                if (lane == 0u) y.v[slot0 * p.rows + row] = acc;
             }
         } else {
             for (uint row = r0 + WARP; row < r1; row += 8) {
@@ -144,15 +135,25 @@ void main() {
                 for (; s < nsb; s++) sb_step(w, xd, row, lane, t, s, true, acc);
                 if ((p.cols & 255) > lane * 8) sb_step(w, xd, row, lane, t, nsb, false, acc);  // partial last super-block
                 acc = warp_sum(acc);
-                if (lane == 0) y.v[k * p.rows + row] = acc;
+                if (lane == 0) y.v[slot0 * p.rows + row] = acc;
             }
         }
     } else if (MAX_NM <= 4u || nm <= 4u) {
         uint slot_reg[4];
         uint t_reg[4];
-        [[unroll]] for (uint u = 0; u < 4; u++) {
-            slot_reg[u] = (u < nm) ? s_slots[u] : 0u;
-            t_reg[u] = (u < nm) ? (slot_reg[u] / p.xg) : 0u;
+        if (bmask != 0u) {
+            uint rem = bmask;
+            [[unroll]] for (uint u = 0; u < 4; u++) {
+                uint idx = rem != 0u ? uint(findLSB(rem)) : 0u;
+                slot_reg[u] = idx;
+                t_reg[u] = idx / p.xg;
+                rem &= rem - 1u;
+            }
+        } else {
+            [[unroll]] for (uint u = 0; u < 4; u++) {
+                slot_reg[u] = (u < nm) ? s_slots[u] : 0u;
+                t_reg[u] = (u < nm) ? (slot_reg[u] / p.xg) : 0u;
+            }
         }
         if (nsb == 2u && (p.cols & 255u) == 0u) {
             uint a0[4], c0[4], a1[4], c1[4];
@@ -216,9 +217,19 @@ void main() {
     } else if (MAX_NM > 4u) {
         uint slot_reg[MAX_NM];
         uint t_reg[MAX_NM];
-        [[unroll]] for (uint u = 0; u < MAX_NM; u++) {
-            slot_reg[u] = (u < nm) ? s_slots[u] : 0u;
-            t_reg[u] = (u < nm) ? (slot_reg[u] / p.xg) : 0u;
+        if (bmask != 0u) {
+            uint rem = bmask;
+            [[unroll]] for (uint u = 0; u < MAX_NM; u++) {
+                uint idx = rem != 0u ? uint(findLSB(rem)) : 0u;
+                slot_reg[u] = idx;
+                t_reg[u] = idx / p.xg;
+                rem &= rem - 1u;
+            }
+        } else {
+            [[unroll]] for (uint u = 0; u < MAX_NM; u++) {
+                slot_reg[u] = (u < nm) ? s_slots[u] : 0u;
+                t_reg[u] = (u < nm) ? (slot_reg[u] / p.xg) : 0u;
+            }
         }
         for (uint row = r0 + WARP; row < r1; row += 8) {
             precise float acc[MAX_NM];

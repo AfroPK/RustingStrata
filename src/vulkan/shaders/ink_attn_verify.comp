@@ -1,0 +1,191 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+
+// Wave32 Split-K + GQA + Multi-Token Inkling 2 verify/decode attention (hd = 128, non-turbo KV).
+// Grid: [nkv, splits, ceil(nt / 4)].
+// Each workgroup handles 1 KV head `kh` across up to 4 query tokens (1 warp per token) and all G = nh/nkv query heads,
+// cooperatively loading 8 K/V rows into shared memory once for all 4 * G queries (12x less KV bandwidth at nt=4, G=3).
+layout(constant_id = 1) const uint G = 3u;
+layout(push_constant) uniform P {
+    F32 q; F32 r; F32 sink;
+    U16 kc; U16 vc; U16 kc_new; U16 vc_new;
+    F32 bias; F32 sc; I32 pos_ptr;
+    uint pos; uint nt; uint nh; uint nkv; uint nr; uint ext; uint ring; uint win;
+} p;
+
+shared float sk[8u * 128u];
+shared float sv[8u * 128u];
+
+const float LOG2E = 1.4426950408889634;
+const float LN2   = 0.6931471805599453;
+
+vec4 ld_kv4_k(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+    if (KV_MODE == 2u) {
+        uint base16 = row * q4_row_stride + q4_head_off;
+        uint b = uint(c.v[base16 + lane]);
+        float16_t d = uint16BitsToHalf(c.v[base16 + q4_sc_off]);
+        const f16vec2 m16 = f16vec2(1032.0hf);
+        f16vec2 a = (unpackFloat2x16(((b & 0x000Fu) | ((b & 0x00F0u) << 12)) | 0x64006400u) - m16) * d;
+        f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
+        return vec4(vec2(a), vec2(z));
+    }
+    uint off = row * kw + kh * 128u + lane * 4u;
+    uvec2 u = KV_MODE == 0u
+        ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])
+        : ldkv4(c, off, 128u, KV_MODE);
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+vec4 ld_kv4_v(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+    if (VKV_MODE == 2u) {
+        uint base16 = row * q4_row_stride + q4_head_off;
+        uint b = uint(c.v[base16 + lane]);
+        float16_t d = uint16BitsToHalf(c.v[base16 + q4_sc_off]);
+        const f16vec2 m16 = f16vec2(1032.0hf);
+        f16vec2 a = (unpackFloat2x16(((b & 0x000Fu) | ((b & 0x00F0u) << 12)) | 0x64006400u) - m16) * d;
+        f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
+        return vec4(vec2(a), vec2(z));
+    }
+    uint off = row * kw + kh * 128u + lane * 4u;
+    uvec2 u = VKV_MODE == 0u
+        ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])
+        : ldkv4(c, off, 128u, VKV_MODE);
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+void main() {
+    uint kh = gl_WorkGroupID.x;
+    uint sy = gl_WorkGroupID.y;
+    uint ns = gl_NumWorkGroups.y;
+    uint t0 = gl_WorkGroupID.z * 4u;
+    uint t = t0 + WARP;
+    uint lane = LANE;
+    uint col = lane * 4u;
+    bool active_t = t < p.nt;
+
+    uint base_pos = uint64_t(p.pos_ptr) != 0ul ? uint(p.pos_ptr.v[0]) : p.pos;
+    uint t_max = min(t0 + 4u, p.nt) - 1u;
+    uint max_q_pos = base_pos + t_max;
+    uint min_q_pos = base_pos + t0;
+    uint start = (p.win > 0u && min_q_pos + 1u > p.win) ? (min_q_pos + 1u - p.win) : 0u;
+    uint total_k = max_q_pos + 1u - start;
+    uint per_s = max((total_k + ns - 1u) / ns, 8u);
+    uint k0 = sy * per_s;
+    uint k1 = min(total_k, k0 + per_s);
+
+    if (k0 >= total_k) {
+        if (active_t) {
+            [[unroll]] for (uint g = 0u; g < G; g++) {
+                uint h = kh * G + g;
+                uint out_base = ((t * p.nh + h) * ns + sy) * 130u;
+                if (lane == 0u) { p.sc.v[out_base] = -3.0e38; p.sc.v[out_base + 1u] = 0.0; }
+                [[unroll]] for (uint d = 0u; d < 4u; d++) p.sc.v[out_base + 2u + col + d] = 0.0;
+            }
+        }
+        return;
+    }
+
+    float scale2 = fdiv(1.0, sqrt_(128.0)) * LOG2E;
+    float qr[G][4];
+    float acc[G][4];
+    float m[G], l[G], sink_v[G], r_reg[G];
+    [[unroll]] for (uint g = 0u; g < G; g++) {
+        uint h = kh * G + g;
+        uint qbase = (t * p.nh + h) * 128u + col;
+        [[unroll]] for (uint d = 0u; d < 4u; d++) {
+            qr[g][d] = active_t ? p.q.v[qbase + d] * scale2 : 0.0;
+            acc[g][d] = 0.0;
+        }
+        m[g] = -3.0e38;
+        l[g] = 0.0;
+        sink_v[g] = active_t ? (p.sink.v[t * p.nh + h] * LOG2E) : 0.0;
+        r_reg[g] = (active_t && p.nr <= 32u && lane < p.nr) ? (p.r.v[(t * p.nh + h) * p.nr + lane] * LOG2E) : 0.0;
+    }
+
+    uint kw = p.nkv * 128u;
+    uint q4_row_stride = p.nkv * 36u;
+    uint q4_head_off = kh * 36u;
+    uint q4_sc_off = 32u + (lane >> 3u);
+    uint q_pos = base_pos + t;
+    uint t_start = (p.win > 0u && q_pos + 1u > p.win) ? (q_pos + 1u - p.win) : 0u;
+    bool ring_pow2 = p.win > 0u && (p.ring & (p.ring - 1u)) == 0u;
+    uint ring_mask = p.ring - 1u;
+
+    for (uint blk = k0; blk < k1; blk += 8u) {
+        uint bcnt = min(8u, k1 - blk);
+        for (uint j = WARP; j < bcnt; j += 4u) {
+            uint kp = start + blk + j;
+            bool use_new = uint64_t(p.kc_new) != 0ul && kp >= base_pos;
+            U16 kbuf = use_new ? p.kc_new : p.kc;
+            U16 vbuf = use_new ? p.vc_new : p.vc;
+            uint row = use_new ? (kp - base_pos) : (p.win > 0u ? (ring_pow2 ? (kp & ring_mask) : (kp % p.ring)) : kp);
+            vec4 kv = ld_kv4_k(kbuf, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            vec4 vv = ld_kv4_v(vbuf, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            uint sb = j * 128u + lane;
+            sk[sb] = kv.x; sk[sb + 32u] = kv.y; sk[sb + 64u] = kv.z; sk[sb + 96u] = kv.w;
+            sv[sb] = vv.x; sv[sb + 32u] = vv.y; sv[sb + 64u] = vv.z; sv[sb + 96u] = vv.w;
+        }
+        barrier();
+        for (uint j = 0u; j < bcnt; j++) {
+            uint kp = start + blk + j;
+            if (active_t && kp >= t_start && kp <= q_pos) {
+                uint sb = j * 128u + lane;
+                float k0v = sk[sb];
+                float k1v = sk[sb + 32u];
+                float k2v = sk[sb + 64u];
+                float k3v = sk[sb + 96u];
+                float v0 = sv[sb];
+                float v1 = sv[sb + 32u];
+                float v2 = sv[sb + 64u];
+                float v3 = sv[sb + 96u];
+                uint dist = q_pos - kp;
+                float bv = (dist < p.ext && p.nr <= 32u && lane < p.nr) ? p.bias.v[dist * p.nr + lane] : 0.0;
+                [[unroll]] for (uint g = 0u; g < G; g++) {
+                    float s = fma(qr[g][0], k0v, fma(qr[g][1], k1v, fma(qr[g][2], k2v, qr[g][3] * k3v)));
+                    if (dist < p.ext) {
+                        if (p.nr <= 32u) {
+                            if (lane < p.nr) s = fma(r_reg[g], bv, s);
+                        } else {
+                            uint h = kh * G + g;
+                            float b = 0.0;
+                            for (uint c = lane; c < p.nr; c += 32u) b += p.r.v[(t * p.nh + h) * p.nr + c] * p.bias.v[dist * p.nr + c];
+                            s += b * LOG2E;
+                        }
+                    }
+                    s = W64 ? warp_sum(s) : subgroupAdd(s);
+                    float logit = s - sink_v[g];
+                    if (logit > m[g]) {
+                        float cs = l[g] > 0.0 ? exp2(m[g] - logit) : 0.0;
+                        m[g] = logit;
+                        l[g] = fma(l[g], cs, 1.0);
+                        acc[g][0] = fma(acc[g][0], cs, v0);
+                        acc[g][1] = fma(acc[g][1], cs, v1);
+                        acc[g][2] = fma(acc[g][2], cs, v2);
+                        acc[g][3] = fma(acc[g][3], cs, v3);
+                    } else {
+                        float e = exp2(logit - m[g]);
+                        l[g] += e;
+                        acc[g][0] = fma(e, v0, acc[g][0]);
+                        acc[g][1] = fma(e, v1, acc[g][1]);
+                        acc[g][2] = fma(e, v2, acc[g][2]);
+                        acc[g][3] = fma(e, v3, acc[g][3]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (active_t) {
+        [[unroll]] for (uint g = 0u; g < G; g++) {
+            uint h = kh * G + g;
+            uint out_base = ((t * p.nh + h) * ns + sy) * 130u;
+            if (lane == 0u) {
+                p.sc.v[out_base] = l[g] > 0.0 ? (m[g] * LN2) : -3.0e38;
+                p.sc.v[out_base + 1u] = l[g];
+            }
+            [[unroll]] for (uint d = 0u; d < 4u; d++) p.sc.v[out_base + 2u + col + d] = acc[g][d];
+        }
+    }
+}
