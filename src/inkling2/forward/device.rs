@@ -661,9 +661,10 @@ impl Device {
         if let Some(cap) = full_cap && need > cap && !use_host_kv {
             let new_cap = grown(need, m.max_ctx);
             let n = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-            let pad = if is_vk { 128 << 20 } else { 512 << 20 };
+            let pad = if is_vk { 256 << 20 } else { 512 << 20 };
             let bytes = if is_vk {
-                n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + pad
+                // `kwk` and `kwv` are u16 word counts (2 bytes/word). Include 1-buffer peak overlap during dtod growth.
+                2 * n * new_cap * (kwk + kwv) + 2 * new_cap * kwk.max(kwv) + sc_bytes(c, new_cap) + pad
             } else {
                 2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + pad
             };
@@ -721,27 +722,31 @@ impl Device {
             if c.swa[layer_of(c, il)] || need <= s.cap { continue; }
             let new_cap = grown(need, m.max_ctx);
             grown_to = new_cap;
-            // K and V are separate buffers with their own word width; sizing both with their sum doubles f16.
-            for (b, words) in [(&mut s.k, kwk), (&mut s.v, kwv)] {
-                let bytes = 2 * new_cap * words;
-                let new = if use_host_kv {
+            // K and V are separate buffers with their own word width; allocate both before swapping so a failure
+            // cannot leave K and V with mismatched capacities.
+            let mut alloc_one = |bytes: usize| -> Result<Buf> {
+                if use_host_kv {
                     spilled_host_kv = true;
-                    be.alloc_host(bytes)?
+                    be.alloc_host(bytes)
                 } else {
                     match be.alloc(bytes) {
-                        Ok(buf) => buf,
+                        Ok(buf) => Ok(buf),
                         Err(_) if is_vk => {
                             use_host_kv = true;
                             spilled_host_kv = true;
-                            be.alloc_host(bytes)?
+                            be.alloc_host(bytes)
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => Err(e),
                     }
-                };
-                be.dtod(b, 0, &new, 0, b.len())?;
-                be.sync()?;  // the copy reads the buffer that `*b = new` frees
-                *b = new;
-            }
+                }
+            };
+            let nk = alloc_one(2 * new_cap * kwk)?;
+            let nv = alloc_one(2 * new_cap * kwv)?;
+            be.dtod(&s.k, 0, &nk, 0, s.k.len())?;
+            be.dtod(&s.v, 0, &nv, 0, s.v.len())?;
+            be.sync()?;  // the copies read the buffers that swapping frees
+            s.k = nk;
+            s.v = nv;
             s.cap = new_cap;
             grew_kv = true;
         }

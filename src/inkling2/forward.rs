@@ -1568,6 +1568,12 @@ impl<'a> Inkling2Model<'a> {
                         let ds_gpu = cap_ds && self.dspark_gpu_ready();
                         let download_dspark = cap_ds && !ds_gpu;
                         let max_ctx = self.max_ctx;
+                        if ds_gpu && let Some(ds) = &mut self.dspark {
+                            if let Err(e) = ds.prepare_gpu(target_end + 1, max_ctx) {
+                                failed = Some(e);
+                            }
+                        }
+                        if failed.is_none() {
                         for (i, c) in seq.chunks(chunk).enumerate() {
                             let want = (i + 1) * chunk >= seq.len();
                             let pos0 = self.toks.len();
@@ -1590,6 +1596,7 @@ impl<'a> Inkling2Model<'a> {
                                 }
                                 Err(e) => { failed = Some(e); break; }
                             }
+                        }
                         }
                         if let Some(e) = failed {
                             crate::say!("inkling2: GPU prefill failed ({e:#}); falling back to host chunk path");

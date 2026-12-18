@@ -715,6 +715,16 @@ impl DsparkDrafter {
 
     pub fn gpu_active(&self) -> bool { self.gpu.is_some() }
 
+    /// Pre-grow GPU DSpark KV and context cache to cover `need_pos` before a long prefill so we allocate once instead
+    /// of reallocating and copying on every chunk boundary.
+    pub fn prepare_gpu(&mut self, need_pos: usize, max_ctx: usize) -> Result<()> {
+        if self.gpu.is_none() { return Ok(()); }
+        let dm = dev::get().context("dspark gpu: no device")?;
+        let d = dm.lock().map_err(|_| anyhow::anyhow!("GPU device lock poisoned"))?;
+        let be = &*d.parts[0].be;
+        self.ensure_gpu_cap(be, need_pos + self.block_size, max_ctx)
+    }
+
     fn ensure_gpu_cap(&mut self, be: &dyn Backend, need: usize, max_ctx: usize) -> Result<()> {
         let g = self.gpu.as_mut().unwrap();
         if need <= g.cap { return Ok(()); }
@@ -726,32 +736,35 @@ impl DsparkDrafter {
         let is_vk = be.name() == "vulkan";
         let mut use_host_kv = super::forward::device::ink_kv_host() && is_vk;
         if !use_host_kv && is_vk {
-            let need_bytes = g.layers.len() * new_cap * (rk + rv) + (128 << 20);
+            let need_bytes = g.layers.len() * new_cap * (rk + rv) + new_cap * rk.max(rv) + (256 << 20);
             if be.mem_info().is_ok_and(|(free, _)| free < need_bytes) {
                 use_host_kv = true;
             }
         }
         for gl in &mut g.layers {
-            for (buf, row_b) in [(&mut gl.kc, rk), (&mut gl.vc, rv)] {
-                let bytes = new_cap * row_b;
-                let nb = if use_host_kv {
-                    be.alloc_host(bytes)?
+            let mut alloc_one = |bytes: usize| -> Result<Buf> {
+                if use_host_kv {
+                    be.alloc_host(bytes)
                 } else {
                     match be.alloc(bytes) {
-                        Ok(b) => b,
+                        Ok(b) => Ok(b),
                         Err(_) if is_vk => {
                             use_host_kv = true;
-                            be.alloc_host(bytes)?
+                            be.alloc_host(bytes)
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => Err(e),
                     }
-                };
-                if self.kv_len > 0 {
-                    be.dtod(buf, 0, &nb, 0, self.kv_len * row_b)?;
-                    be.sync()?;
                 }
-                *buf = nb;
+            };
+            let nk = alloc_one(new_cap * rk)?;
+            let nv = alloc_one(new_cap * rv)?;
+            if self.kv_len > 0 {
+                be.dtod(&gl.kc, 0, &nk, 0, self.kv_len * rk)?;
+                be.dtod(&gl.vc, 0, &nv, 0, self.kv_len * rv)?;
+                be.sync()?;
             }
+            gl.kc = nk;
+            gl.vc = nv;
         }
         let nctx = be.alloc_host(new_cap * n * 4)?;
         if self.kv_len > 0 {
