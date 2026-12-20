@@ -53,6 +53,18 @@ impl Vk {
                     for nm in [1u32, 4, 8, 17] {
                         let _ = self.0.pipeline(&mut st, "moe_gemv_q", &[&ws[..], &[nm]].concat());
                     }
+                    if matches!(ty, GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S) {
+                        for nm in [1u32, 3, 4] {
+                            let _ = self.0.pipeline(&mut st, "moe_gemv_iq8", &[&ws[..], &[nm, 0]].concat());
+                        }
+                    }
+                    if !matches!(ty, GgmlType::IQ1S | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S) {
+                        for nt in [1u32, 2, 3, 4] {
+                            for rpw in [2u32, 4] {
+                                let _ = self.0.pipeline(&mut st, "gemv_q", &[&ws[..], &[nt, 1, rpw, 1]].concat());
+                            }
+                        }
+                    }
                     let _ = self.0.pipeline(&mut st, "moe_down_combine", &ws);
                 } else {
                     for nt in [1u32, 3, 5, 9, 17] {
@@ -82,6 +94,10 @@ impl Vk {
             for name in ["swiglu_q", "quant_xq", "hc_write_norm", "hc_mix_q"] {
                 let _ = self.0.pipeline(&mut st, name, &[self.0.llama]);
             }
+            for nt in 1u32..=4 {
+                let _ = self.0.pipeline(&mut st, "hc_up_mix_q", &[self.0.llama, nt]);
+            }
+            let _ = self.0.pipeline(&mut st, "dense_prefetch", &[]);
         }
         Ok(())
     }

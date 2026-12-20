@@ -10,23 +10,30 @@ layout(push_constant) uniform P { F32 xn; F32 g; F32 out_; U32 xq; uint n; uint 
 void main() {
     uint t = gl_WorkGroupID.y;
     uint c = gl_WorkGroupID.x * 256u;
+    if (c >= p.n) return;  // subgroup-uniform early exit
     uint i = c + gl_LocalInvocationID.x * 8u;
-    if (i >= p.n) return;
+    bool live = i < p.n;
     uint b = t * p.hc * p.n + i;
     float v[8], mx = 0.0;
     [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = 0.0;
-    for (uint s = 0u; s < p.hc; s++) {
-        uint off = b + s * p.n;
-        [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] += fdiv(p.xn.v[off + j] * sigmoid(p.g.v[off + j]), float(p.hc));
-    }
-    [[unroll]] for (uint j = 0u; j < 8u; j++) {
-        p.out_.v[t * p.n + i + j] = v[j];
-        mx = max(mx, abs(v[j]));
+    if (live) {
+        float inv_hc = fdiv(1.0, float(p.hc));
+        for (uint s = 0u; s < p.hc; s++) {
+            uint off = b + s * p.n;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] += p.xn.v[off + j] * sigmoid(p.g.v[off + j]);
+        }
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            v[j] *= inv_hc;
+            p.out_.v[t * p.n + i + j] = v[j];
+            mx = max(mx, abs(v[j]));
+        }
     }
     float dd, id;
     if (LLAMA_Q8) {
         float sv = 0.0; uint si = 1u << 30;
-        [[unroll]] for (uint j = 0u; j < 8u; j++) if (abs(v[j]) == mx && si > (i - c) + j) { sv = v[j]; si = (i - c) + j; }
+        if (live) {
+            [[unroll]] for (uint j = 0u; j < 8u; j++) if (abs(v[j]) == mx && si > (i - c) + j) { sv = v[j]; si = (i - c) + j; }
+        }
         [[unroll]] for (uint o = 1u; o < 32u; o <<= 1u) {
             float ov = subgroupShuffleXor(sv, o); uint oi = subgroupShuffleXor(si, o);
             if (abs(ov) > abs(sv) || (abs(ov) == abs(sv) && oi < si)) { sv = ov; si = oi; }
@@ -38,6 +45,7 @@ void main() {
         mx = max(mx, subgroupShuffleXor(mx, 2u));
         dd = rcp_d(mx, 127.0); id = mx > 0.0 ? rcp_d(127.0, mx) : 0.0;
     }
+    if (!live) return;
     int r[8];
     [[unroll]] for (uint j = 0u; j < 8u; j++) r[j] = int(roundEven(v[j] * id));
     uint qo = (t * p.n + i) / 4u;

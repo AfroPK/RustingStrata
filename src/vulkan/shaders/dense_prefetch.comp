@@ -1,0 +1,61 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+// Prefetch the next layer's dense weights into L2 / Infinity Cache while moe_combine waits on the CPU worker.
+// Mirrors dense_prefetch in src/cuda/kernels.cu. Returns immediately if all slots hit or the CPU worker already finished.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(push_constant) uniform P {
+    MB mb;
+    I32 slots;
+    I32 step;
+    U64 ranges;
+    U32 sink;
+    uint kt;
+    uint nr;
+} p;
+
+shared uint s_go;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint seq = uint(p.step.v[1]);
+    if (tid == 0u) {
+        bool miss = false;
+        for (uint j = 0u; j < p.kt; j++) {
+            if (p.slots.v[j] < 0) { miss = true; break; }
+        }
+        uint done = miss ? atomicLoad(p.mb.v[16], gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                      gl_SemanticsAcquire | gl_SemanticsMakeVisible) : seq;
+        s_go = (miss && done != seq) ? 1u : 0u;
+    }
+    barrier();
+    if (s_go == 0u) return;
+
+    uint acc = 0u;
+    uint per_round = gl_NumWorkGroups.x * 256u;
+    uint g_off = gl_WorkGroupID.x * 256u + tid;
+    for (uint r = 0u; r < p.nr; r++) {
+        uint64_t base_addr = p.ranges.v[2u * r];
+        uint lines = uint(p.ranges.v[2u * r + 1u] >> 7ul);
+        for (uint b = 0u; b < lines; b += per_round) {
+            if (tid == 0u) {
+                uint done = atomicLoad(p.mb.v[16], gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                       gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+                s_go = (done != seq) ? 1u : 0u;
+            }
+            barrier();
+            if (s_go == 0u) { r = p.nr; break; }
+            uint i = b + g_off;
+            if (i < lines) {
+                acc ^= U32(base_addr + (uint64_t(i) << 7ul)).v[0];
+            }
+            barrier();
+        }
+    }
+    if (acc == 0x7FFFFFFFu && tid == 0u && uint64_t(p.sink) != 0ul) {
+        p.sink.v[0] = acc;
+    }
+}

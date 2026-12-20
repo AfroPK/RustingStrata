@@ -521,19 +521,23 @@ pub fn trim_working_set() {
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct Win32Range { va: usize, n: usize }
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn PrefetchVirtualMemory(p: isize, count: usize, ranges: *const Win32Range, flags: u32) -> i32;
+}
+
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
 pub fn will_need(p: usize, n: usize) {
     // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
     // it the model on a hard disk was read a page fault at a time while it decoded.
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct Range { va: usize, n: usize }
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> isize;
-            fn PrefetchVirtualMemory(p: isize, count: usize, ranges: *const Range, flags: u32) -> i32;
-        }
-        let r = Range { va: p & !4095, n: p + n - (p & !4095) };
+        let r = Win32Range { va: p & !4095, n: p + n - (p & !4095) };
         unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0) };
     }
     // One call reads at most one readahead window and silently skips the rest of its range (16 MB steps on a 4 MB
@@ -546,6 +550,28 @@ pub fn will_need(p: usize, n: usize) {
             madvise(a, l, 3);
             a += l;
         }
+    }
+}
+
+/// Batch scatter-gather OS prefetch for multiple disjoint mapped ranges (used by PLE row lookups on Windows so
+/// 16-64 random 4 KB page faults issue in a single high-QD NVMe batch instead of serially stalling decode).
+pub fn will_need_many(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() { return; }
+    #[cfg(windows)]
+    {
+        let mut entries = Vec::with_capacity(ranges.len());
+        for &(p, n) in ranges {
+            if n == 0 { continue; }
+            let va = p & !4095;
+            entries.push(Win32Range { va, n: p + n - va });
+        }
+        if !entries.is_empty() {
+            unsafe { PrefetchVirtualMemory(GetCurrentProcess(), entries.len(), entries.as_ptr(), 0) };
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for &(p, n) in ranges { will_need(p, n); }
     }
 }
 

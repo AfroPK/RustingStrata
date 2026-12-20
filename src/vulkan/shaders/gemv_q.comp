@@ -20,7 +20,9 @@ layout(constant_id = 6) const uint SPLIT = 1;
 layout(constant_id = 7) const uint RPW = 1;
 // XLDS: 0 = off, 1 = LDS cache x for cols <= 2304, 2 = LDS cache x for cols <= 3072 (supports gemvq, gemvq2, gemv_rows_n).
 layout(constant_id = 8) const uint XLDS = 0;
-const bool HAS_TBL = T == 16u || T == 17u || T == 18u || T == 19u || T == 20u || T == 21u || T == 22u || T == 23u || T == 40u;
+// Large-table IQ types (IQ2_XXS/XS/S, IQ1_S) skip XLDS to keep total LDS low; IQ4_NL/IQ4_XS/IQ3_S/IQ3_XXS/NVFP4
+// tables are only 1-2 KB and fit cleanly alongside the 15 KB LDS x cache (<= 17 KB total, 3-4 WGs/CU on RDNA2).
+const bool HAS_TBL = T == 16u || T == 17u || T == 19u || T == 22u;
 const bool USE_X_LDS = (XLDS > 0u) && (SPLIT == 1u) && (NT <= 8u) && !HAS_TBL;
 const uint XN8 = (XLDS == 2u) ? 384u : 288u;
 const uint XN32 = (XLDS == 2u) ? 96u : 72u;
@@ -115,7 +117,7 @@ void main() {
                 precise float acc[NT];
                 [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
                 uint s = 0u;
-                if (NT <= 4u) {
+                if (NT <= 2u || (NT <= 4u && T != 14u)) {
                     for (; s + 2u <= nsb; s += 2u) [[unroll]] for (uint j = 0u; j < 2u; j++) sb_step_lds(p.w, wrow, rb, lane, s + j, true, n8, n32, acc);
                 }
                 for (; s < nsb; s++) sb_step_lds(p.w, wrow, rb, lane, s, true, n8, n32, acc);
@@ -140,7 +142,7 @@ void main() {
                 precise float acc[NT];
                 [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
                 uint s = 0u;
-                if (NT <= 4u) {
+                if (NT <= 2u || (NT <= 4u && T != 14u)) {
                     for (; s + 2u <= nsb; s += 2u) [[unroll]] for (uint j = 0u; j < 2u; j++) sb_step_lds(w, lr, rb, lane, s + j, true, n8, n32, acc);
                 }
                 for (; s < nsb; s++) sb_step_lds(w, lr, rb, lane, s, true, n8, n32, acc);

@@ -454,32 +454,34 @@ void main() {
     uint li = gl_LocalInvocationIndex;
     load_iq_tables(li);
 
-    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride);
-    F32 xd = F32(uint64_t(p.xq) + uint64_t(p.ntok) * 2304ul);
+    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride + (COMPACT != 0u ? 0ul : uint64_t(gl_WorkGroupID.z) * p.masks));
+    F32 y = F32(uint64_t(p.y) + (COMPACT != 0u ? 0ul : uint64_t(gl_WorkGroupID.z) * p.y2));
+    uint nsb = p.cols >> 8u, n8 = p.cols >> 3u, n32 = p.cols >> 5u;
+    F32 xd = F32(uint64_t(p.xq) + uint64_t(p.ntok) * uint64_t(p.cols));
     U32x2 xq2 = U32x2(uint64_t(p.xq));
     uint r0 = gl_WorkGroupID.x * 8u * p.rpw, r1 = min(p.rows, r0 + 8u * p.rpw);
     uint ib = lane & 7u, rw = lane >> 3u;
-    uint rb = 9u * SBB;
+    uint rb = nsb * SBB;
 
     if (MAX_NM <= 1u || nm <= 1u) {
         uint slot0 = (COMPACT != 0u) ? uint(findLSB(bmask)) : k;
         uint t = slot0 / p.xg;
-        for (uint i = li; i < 288u; i += 256u) {
-            uvec2 v = xq2.v[t * 288u + i];
+        for (uint i = li; i < n8; i += 256u) {
+            uvec2 v = xq2.v[t * n8 + i];
             s_xqa[i] = v.x;
             s_xqc[i] = v.y;
         }
-        if (li < 72u) s_xd[li] = xd.v[t * 72u + li];
+        if (li < n32) s_xd[li] = xd.v[t * n32 + li];
         barrier();
 
         for (uint row = r0 + WARP * 4u + rw; row < r1; row += 32u) {
             precise float acc = 0.0;
             uint row_off = row * rb;
-            [[dont_unroll]] for (uint s = 0u; s < 9u; s++) {
+            [[dont_unroll]] for (uint s = 0u; s < nsb; s++) {
                 step_sb_1(w, row_off + s * SBB, ib, s * 32u + ib * 4u, s * 8u + ib, acc);
             }
             acc = sum8(acc);
-            if (ib == 0u) p.y.v[slot0 * p.rows + row] = acc;
+            if (ib == 0u) y.v[slot0 * p.rows + row] = acc;
         }
     } else {
         uint slot_reg[MAX_NM], t_reg[MAX_NM];
@@ -491,13 +493,13 @@ void main() {
             rem &= rem - 1u;
         }
         for (uint u = 0u; u < nm; u++) {
-            uint qb = t_reg[u] * 288u, db = t_reg[u] * 72u;
-            for (uint i = li; i < 288u; i += 256u) {
+            uint qb = t_reg[u] * n8, db = t_reg[u] * n32;
+            for (uint i = li; i < n8; i += 256u) {
                 uvec2 v = xq2.v[qb + i];
                 s_xqa[u * 288u + i] = v.x;
                 s_xqc[u * 288u + i] = v.y;
             }
-            if (li < 72u) s_xd[u * 72u + li] = xd.v[db + li];
+            if (li < n32) s_xd[u * 72u + li] = xd.v[db + li];
         }
         barrier();
 
@@ -505,13 +507,13 @@ void main() {
             precise float acc[MAX_NM];
             [[unroll]] for (uint u = 0u; u < MAX_NM; u++) acc[u] = 0.0;
             uint row_off = row * rb;
-            [[dont_unroll]] for (uint s = 0u; s < 9u; s++) {
+            [[dont_unroll]] for (uint s = 0u; s < nsb; s++) {
                 step_sb_nm(w, row_off + s * SBB, ib, s * 32u + ib * 4u, s * 8u + ib, nm, acc);
             }
             [[unroll]] for (uint u = 0u; u < MAX_NM; u++) {
                 if (u < nm) {
                     float a = sum8(acc[u]);
-                    if (ib == 0u) p.y.v[slot_reg[u] * p.rows + row] = a;
+                    if (ib == 0u) y.v[slot_reg[u] * p.rows + row] = a;
                 }
             }
         }

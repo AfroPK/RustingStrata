@@ -23,6 +23,6 @@ void main() {
     }
     uint b = t * p.hc * p.n + i;
     float s = 0.0;
-    for (uint c = 0; c < p.hc; c++) s += fdiv(p.xn.v[b + c * p.n] * sigmoid(p.g.v[b + c * p.n]), float(p.hc));
-    p.out_.v[t * p.n + i] = s;
+    for (uint c = 0; c < p.hc; c++) s += p.xn.v[b + c * p.n] * sigmoid(p.g.v[b + c * p.n]);
+    p.out_.v[t * p.n + i] = s * fdiv(1.0, float(p.hc));
 }

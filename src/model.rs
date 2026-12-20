@@ -933,10 +933,30 @@ impl<'a> Model<'a> {
         rows
     }
 
+    /// Issue an asynchronous OS scatter-gather prefetch for a batch of mmapped PLE rows so Windows NVMe
+    /// page faults run at high queue depth instead of serially stalling decode (`embed_htod`).
+    fn ple_prefetch(&self, rows: &[u64]) {
+        if !cfg!(windows) || rows.is_empty() || self.ple.as_ref().and_then(|p| p.direct.as_ref()).is_some() { return; }
+        let Ok(table) = self.w.get("per_layer_token_embd.weight") else { return; };
+        let rb = table.row_bytes();
+        if rb == 0 { return; }
+        let base = table.data.as_ptr() as usize;
+        let len = table.data.len();
+        let mut ranges = Vec::with_capacity(rows.len());
+        for &r in rows {
+            let off = (r as usize).saturating_mul(rb);
+            if off + rb <= len {
+                ranges.push((base + off, rb));
+            }
+        }
+        crate::weights::will_need_many(&ranges);
+    }
+
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
     pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
         let rows = self.ple_rows(prev, token);
         if rows.is_empty() { return Vec::new() }
+        self.ple_prefetch(&rows);
         let mut emb = vec![0f32; self.cfg.n_embd];
         self.ple_read(&rows, &mut emb);
         emb
@@ -948,6 +968,7 @@ impl<'a> Model<'a> {
         use rayon::prelude::*;
         if let [t] = tokens { return self.ple_embed(prev, *t); }
         let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect();
+        self.ple_prefetch(&rows);
         let d = self.cfg.n_embd_ple;
         let mut pe = vec![0f32; rows.len() * d];
         let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
