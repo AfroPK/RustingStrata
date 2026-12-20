@@ -78,7 +78,8 @@ void main() {
             lg[s] = dv * sc[s] * inv_sqn;
             mx = max(mx, lg[s]);
         }
-        [[unroll]] for (uint s = 0u; s < NS; s++) { lg[s] = expf_(lg[s] - mx); z += lg[s]; }
+        const float LOG2E = 1.4426950408889634;
+        [[unroll]] for (uint s = 0u; s < NS; s++) { lg[s] = exp2((lg[s] - mx) * LOG2E); z += lg[s]; }
         float inv_z = fdiv(1.0, z);
         [[unroll]] for (uint s = 0u; s < NS; s++) { lg[s] = lg[s] * inv_z * sc[s]; }
 
@@ -93,7 +94,6 @@ void main() {
             mss += dot(mv, mv);
         }
         float rsc = fdiv(1.0, sqrt_(block_sum(mss) * inv_n + p.eps));
-        barrier();
 
         F32x4 dst4 = F32x4(uint64_t(p.o) + uint64_t((j * p.nt + tok) * p.n) * 4ul);
         F32x4 gw4 = F32x4(uint64_t(p.nw) + uint64_t(wid * p.n) * 4ul);

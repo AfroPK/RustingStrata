@@ -626,6 +626,16 @@ pub trait Backend: Send {
     ) -> anyhow::Result<()> {
         anyhow::bail!("{}: ink_conv_fused not implemented", self.name())
     }
+    /// Fused K/V short causal conv (nc == 4, hd == 128) + head clip/RMSNorm + KV cache store.
+    /// Returns `Ok(true)` if executed, `Ok(false)` to fall back to `ink_conv_fused` + `ink_clip`.
+    #[allow(clippy::too_many_arguments)]
+    fn ink_conv_clip_kv(
+        &self, _cur: u64, _w: u64, _taps: u64, _hist: u64, _conv_log: u64, _dst: u64, _pos_ptr: u64,
+        _nkv: usize, _hd: usize, _nc: usize, _nt: usize, _thr: f32, _eps: f32,
+        _dst_at0: usize, _dst_ring: usize, _which: u32,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Single-dispatch Inkling 2 verify hist backup (`mode = 0`) and hist rollback + SWA KV commit (`mode = 1`).
     #[allow(clippy::too_many_arguments)]
     fn ink_commit_verify(

@@ -43,15 +43,24 @@ void main() {
         int id = 0;
         if (p.n == 128u) {
             // Fast 4-register unrolled path for Inkling 2 (n_expert == 128): zero scratch / v_movrels.
+            // Preload all 4 logits + 4 biases first so memory latency overlaps across the 4 loads.
             uint rbase = row * 128u + lane;
-            float p0 = sigmoid(p.logits.v[rbase]);
-            float p1 = sigmoid(p.logits.v[rbase + 32u]);
-            float p2 = sigmoid(p.logits.v[rbase + 64u]);
-            float p3 = sigmoid(p.logits.v[rbase + 96u]);
-            uint k0 = f2key(p0 + (has_b ? p.bias.v[lane] : 0.0));
-            uint k1 = f2key(p1 + (has_b ? p.bias.v[lane + 32u] : 0.0));
-            uint k2 = f2key(p2 + (has_b ? p.bias.v[lane + 64u] : 0.0));
-            uint k3 = f2key(p3 + (has_b ? p.bias.v[lane + 96u] : 0.0));
+            float l0 = p.logits.v[rbase];
+            float l1 = p.logits.v[rbase + 32u];
+            float l2 = p.logits.v[rbase + 64u];
+            float l3 = p.logits.v[rbase + 96u];
+            float b0 = has_b ? p.bias.v[lane] : 0.0;
+            float b1 = has_b ? p.bias.v[lane + 32u] : 0.0;
+            float b2 = has_b ? p.bias.v[lane + 64u] : 0.0;
+            float b3 = has_b ? p.bias.v[lane + 96u] : 0.0;
+            float p0 = sigmoid(l0);
+            float p1 = sigmoid(l1);
+            float p2 = sigmoid(l2);
+            float p3 = sigmoid(l3);
+            uint k0 = f2key(p0 + b0);
+            uint k1 = f2key(p1 + b1);
+            uint k2 = f2key(p2 + b2);
+            uint k3 = f2key(p3 + b3);
             for (uint j = 0u; j < p.k; j++) {
                 uint bk = k0, bi = lane;
                 if (k1 > bk) { bk = k1; bi = lane + 32u; }
@@ -128,12 +137,10 @@ void main() {
     if (tid < 32u) {
         uint np = p.nt * p.k;
         uint mask = 0u;
-        int e = -1;
-        if (tid < np) {
-            e = s_ids[tid];
-            for (uint j = 0u; j < np; j++) {
-                if (s_ids[j] == e) mask |= (1u << j);
-            }
+        int e = (tid < np) ? s_ids[tid] : -1;
+        for (uint j = 0u; j < np; j++) {
+            int ej = subgroupShuffle(e, j);
+            if (tid < np && ej == e) mask |= (1u << j);
         }
         bool is_first = (tid < np) && (e >= 0) && ((mask & ((1u << tid) - 1u)) == 0u);
         uint first_mask = subgroupBallot(is_first).x;

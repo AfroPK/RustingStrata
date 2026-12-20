@@ -1823,9 +1823,26 @@ impl Device {
         let log_alpha = if ml.swa { 0.0 } else { c.log_alpha };
         let taps = if ml.conv_proj.is_some() { [p.kp, p.vp] } else { [0, 0] };
         let conv_log_a = pf.conv_log.addr();
+        let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
+        let (bk, bv) = (il * VERIFY_MAX * rk, il * VERIFY_MAX * rv);
+        let (kd, vd, kv_at0, kv_ring, kv_pos_ptr, kc_new, vc_new, ring, win) = if ml.swa {
+            let (kd, vd) = (pf.swa_kc_log.addr() + bk as u64, pf.swa_vc_log.addr() + bv as u64);
+            (kd, vd, 0usize, nt, 0u64, kd, vd, c.n_swa, c.n_swa)
+        } else {
+            let (at0, pp) = if graph { (0usize, self.s.pos) } else { (pos0, 0u64) };
+            (ds.k.addr(), ds.v.addr(), at0, ds.cap, pp, 0u64, 0u64, ds.cap, 0usize)
+        };
+        let mut fused_kv = false;
         be.batch(&mut || {
-            be.ink_conv_fused(p.k, 0, l.convs[0].addr(), taps[0], hist(0), conv_log_a + log_base as u64, p.k2, 0, kw, nc, hd, nt, 0)?;
-            be.ink_conv_fused(p.v, 0, l.convs[1].addr(), taps[1], hist(1), conv_log_a + (log_base + 4 * VERIFY_MAX * kw) as u64, p.v2, 0, kw, nc, hd, nt, 0)?;
+            let fk = be.ink_conv_clip_kv(p.k, l.convs[0].addr(), taps[0], hist(0), conv_log_a + log_base as u64, kd, kv_pos_ptr, nkv, hd, nc, nt, c.qk_clip, 0.0, kv_at0, kv_ring, 0)?;
+            let fv = if fk {
+                be.ink_conv_clip_kv(p.v, l.convs[1].addr(), taps[1], hist(1), conv_log_a + (log_base + 4 * VERIFY_MAX * kw) as u64, vd, kv_pos_ptr, nkv, hd, nc, nt, 0.0, c.eps, kv_at0, kv_ring, 1)?
+            } else { false };
+            fused_kv = fk && fv;
+            if !fused_kv {
+                be.ink_conv_fused(p.k, 0, l.convs[0].addr(), taps[0], hist(0), conv_log_a + log_base as u64, p.k2, 0, kw, nc, hd, nt, 0)?;
+                be.ink_conv_fused(p.v, 0, l.convs[1].addr(), taps[1], hist(1), conv_log_a + (log_base + 4 * VERIFY_MAX * kw) as u64, p.v2, 0, kw, nc, hd, nt, 0)?;
+            }
             if graph {
                 be.ink_clip_pos(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 1, self.s.pos, log_alpha, c.log_floor)?;
                 be.ink_clip_pos(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 1, self.s.pos, log_alpha, c.log_floor)
@@ -1834,27 +1851,24 @@ impl Device {
                 be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)
             }
         })?;
-        let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
-        let (bk, bv) = (il * VERIFY_MAX * rk, il * VERIFY_MAX * rv);
-        let (kc_new, vc_new, ring, win) = if ml.swa {
-            let (kd, vd) = (pf.swa_kc_log.addr() + bk as u64, pf.swa_vc_log.addr() + bv as u64);
-            be.batch(&mut || {
-                be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, kd, 0, nt, 0, 0.0, 1.0)?;
-                be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, vd, 0, nt, 0, 0.0, 1.0)
-            })?;
-            (kd, vd, c.n_swa, c.n_swa)
-        } else {
-            be.batch(&mut || {
-                if graph {
-                    be.ink_clip_pos(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, ds.k.addr(), ds.cap, self.s.pos, 0.0, 1.0)?;
-                    be.ink_clip_pos_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, ds.v.addr(), ds.cap, self.s.pos, 0.0, 1.0)
-                } else {
-                    be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, ds.k.addr(), pos0, ds.cap, 0, 0.0, 1.0)?;
-                    be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, ds.v.addr(), pos0, ds.cap, 0, 0.0, 1.0)
-                }
-            })?;
-            (0, 0, ds.cap, 0)
-        };
+        if !fused_kv {
+            if ml.swa {
+                be.batch(&mut || {
+                    be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, kd, 0, nt, 0, 0.0, 1.0)?;
+                    be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, vd, 0, nt, 0, 0.0, 1.0)
+                })?;
+            } else {
+                be.batch(&mut || {
+                    if graph {
+                        be.ink_clip_pos(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, ds.k.addr(), ds.cap, self.s.pos, 0.0, 1.0)?;
+                        be.ink_clip_pos_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, ds.v.addr(), ds.cap, self.s.pos, 0.0, 1.0)
+                    } else {
+                        be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, ds.k.addr(), pos0, ds.cap, 0, 0.0, 1.0)?;
+                        be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, ds.v.addr(), pos0, ds.cap, 0, 0.0, 1.0)
+                    }
+                })?;
+            }
+        }
         let splits = Self::verify_attn_splits(pos0 + nt, nt, ml.swa);
         let att_xq = match be.ink_attn_verify(
             p.q, p.r, p.sink, p.og, ds.k.addr(), ds.v.addr(), kc_new, vc_new, l.rel_bias.addr(),
@@ -1988,9 +2002,9 @@ impl Device {
     /// Split-K count for `ink_attn_verify`: scales up to 64 splits at deep context inside the existing `verify_sc`
     /// allocation (`VERIFY_MAX * 16` slots per head = 256, so `nt <= 4` fits up to 64 splits with zero extra VRAM).
     fn verify_attn_splits(pos_end: usize, nt: usize, swa: bool) -> usize {
-        if pos_end <= 288 { return 1; }
+        if pos_end <= 384 { return 1; }
         let want = if swa || pos_end <= 2048 {
-            16
+            8
         } else if pos_end <= 16384 {
             32
         } else {

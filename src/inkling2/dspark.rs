@@ -797,7 +797,7 @@ impl DsparkDrafter {
             let p0 = pos0 + t0;
             be.put(&[p0 as i32, 0i32], &g.ctx_step, 0)?;
             let feats_chunk = feats_addr + (4 * t0 * n) as u64;
-            let use_gemm = bt >= 32;
+            let use_gemm = bt > crate::cpu_worker::TMAX;
             be.dspark_mix_norm(
                 feats_chunk, g.fuse_sm.addr(), g.mix_norms.addr(),
                 g.mix_out.addr(), if use_gemm { 0 } else { g.mix_xq.addr() }, g.ctx_cache.addr(),
@@ -1080,7 +1080,7 @@ impl DsparkDrafter {
                     )
                 })?;
                 let win = if l.swa { n_swa + bs } else { 0 };
-                let splits = if split_tier == 1 { 1 } else if l.swa { 16 } else { split_tier };
+                let splits = if split_tier == 1 { 1 } else if l.swa { 8 } else { split_tier };
                 let attq_used = be.dspark_attn_q(
                     g.q.addr(), gl.kc.addr(), gl.vc.addr(),
                     g.att.addr(), g.attp.addr(), g.step_full.addr(),

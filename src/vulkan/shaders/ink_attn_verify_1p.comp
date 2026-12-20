@@ -1,6 +1,7 @@
 #version 460
 layout(local_size_x = 256) in;
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
 
 // Single-pass Wave32/Wave64 fused attention + virtual sink + sigmoid(gate) + quant_xq (hd = 128, non-turbo KV).
 // Grid: [nh, nt, 1]. 8 logical warps cooperatively scan KV positions with ZERO barriers inside the KV loop,
@@ -21,6 +22,20 @@ const float LOG2E = 1.4426950408889634;
 shared float s_m[8];
 shared float s_l[8];
 shared float s_o[8u * 128u];
+
+float bcast32(float v, uint l) {
+    return W64 ? subgroupShuffle(v, (gl_SubgroupInvocationID & ~31u) + l) : subgroupBroadcast(v, l);
+}
+
+float scatter4(float v0, float v1, float v2, float v3, bool hi16, bool hi8) {
+    float a0 = (hi16 ? v2 : v0) + subgroupShuffleXor(hi16 ? v0 : v2, 16u);
+    float a1 = (hi16 ? v3 : v1) + subgroupShuffleXor(hi16 ? v1 : v3, 16u);
+    float r  = (hi8  ? a1 : a0) + subgroupShuffleXor(hi8  ? a0 : a1, 8u);
+    r += subgroupShuffleXor(r, 4u);
+    r += subgroupShuffleXor(r, 2u);
+    r += subgroupShuffleXor(r, 1u);
+    return r;
+}
 
 vec4 ld_kv4_k(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
     if (KV_MODE == 2u) {
@@ -89,7 +104,61 @@ void main() {
     uint q4_head_off = kh * 36u;
     uint q4_sc_off = 32u + (lane >> 3u);
 
-    for (uint kp = start + w; kp < cache_end; kp += 8u) {
+    uint n_cache = (cache_end > start) ? (cache_end - start) : 0u;
+    uint blk_end = ((!ring_wrap || ring_pow2) && (!CAUSAL || p.nr <= 32u)) ? (n_cache & ~31u) : 0u;
+    if (blk_end > 0u) {
+        bool hi16 = (lane & 16u) != 0u;
+        bool hi8  = (lane & 8u) != 0u;
+        for (uint blk = 0u; blk < blk_end; blk += 32u) {
+            uint kp0 = start + blk + w * 4u;
+            uint r0 = ring_wrap ? (kp0 & ring_mask) : kp0;
+            uint r1 = ring_wrap ? ((kp0 + 1u) & ring_mask) : (kp0 + 1u);
+            uint r2 = ring_wrap ? ((kp0 + 2u) & ring_mask) : (kp0 + 2u);
+            uint r3 = ring_wrap ? ((kp0 + 3u) & ring_mask) : (kp0 + 3u);
+            vec4 k0 = ld_kv4_k(p.kc, r0, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            vec4 k1 = ld_kv4_k(p.kc, r1, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            vec4 k2 = ld_kv4_k(p.kc, r2, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            vec4 k3 = ld_kv4_k(p.kc, r3, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            float d0 = dot(qr, k0);
+            float d1 = dot(qr, k1);
+            float d2 = dot(qr, k2);
+            float d3 = dot(qr, k3);
+            if (CAUSAL && lane < p.nr) {
+                uint dist0 = q_pos - kp0;
+                if (dist0 < p.ext) d0 = fma(r_reg, p.bias.v[dist0 * p.nr + lane], d0);
+                if (dist0 - 1u < p.ext) d1 = fma(r_reg, p.bias.v[(dist0 - 1u) * p.nr + lane], d1);
+                if (dist0 - 2u < p.ext) d2 = fma(r_reg, p.bias.v[(dist0 - 2u) * p.nr + lane], d2);
+                if (dist0 - 3u < p.ext) d3 = fma(r_reg, p.bias.v[(dist0 - 3u) * p.nr + lane], d3);
+            }
+            float s = scatter4(d0, d1, d2, d3, hi16, hi8);
+            float my_s = CAUSAL ? (s - sink_v) : s;
+            float mx4 = max(my_s, subgroupShuffleXor(my_s, 16u));
+            mx4 = max(mx4, subgroupShuffleXor(mx4, 8u));
+            float m_new = max(m, mx4);
+            float exp_arg = (lane == 4u) ? (l > 0.0 ? (m - m_new) : -200.0) : (my_s - m_new);
+            float my_e = exp2(exp_arg);
+            if (m_new > m) {
+                float cs = bcast32(my_e, 4u);
+                m = m_new;
+                l *= cs;
+                acc *= cs;
+            }
+            vec4 v0 = ld_kv4_v(p.vc, r0, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            float e0 = bcast32(my_e, 0u);
+            l += e0; acc = fma(vec4(e0), v0, acc);
+            vec4 v1 = ld_kv4_v(p.vc, r1, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            float e1 = bcast32(my_e, 8u);
+            l += e1; acc = fma(vec4(e1), v1, acc);
+            vec4 v2 = ld_kv4_v(p.vc, r2, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            float e2 = bcast32(my_e, 16u);
+            l += e2; acc = fma(vec4(e2), v2, acc);
+            vec4 v3 = ld_kv4_v(p.vc, r3, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            float e3 = bcast32(my_e, 24u);
+            l += e3; acc = fma(vec4(e3), v3, acc);
+        }
+    }
+
+    for (uint kp = start + blk_end + w; kp < cache_end; kp += 8u) {
         uint row = ring_wrap ? (ring_pow2 ? (kp & ring_mask) : (kp % p.ring)) : kp;
         vec4 kv = ld_kv4_k(p.kc, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
         vec4 vv = ld_kv4_v(p.vc, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
@@ -180,7 +249,7 @@ void main() {
         uint tot_w = p.nh * 128u;
         uint idx = t * tot_w + h * 128u + tid;
         float v = fdiv(acc_f, z);
-        if (has_gate) v *= sigmoid(p.gate.v[idx]);
+        if (has_gate) v *= fdiv(1.0, 1.0 + exp2(-p.gate.v[idx] * LOG2E));
         p.o.v[idx] = v;
         if (uint64_t(p.xq) != 0ul) {
             float amx = warp_max(abs(v));

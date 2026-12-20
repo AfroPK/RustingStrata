@@ -49,6 +49,8 @@ uint vsub4(uint a, uint c) { return ((a | 0x80808080u) - c) ^ 0x80808080u; }
 // Split 32-bit LDS tables: avoids 64-bit LDS bank conflicts on RDNA2.
 shared uint s_t0[T == 19u || T == 22u || T == 29u ? 1024u : (T == 17u || T == 21u ? 512u : 256u)];
 shared uint s_t1[T == 22u ? 1024u : (T == 17u ? 512u : (T == 16u ? 256u : 1u))];
+// 1 KB 8-bit -> 4-byte shifted-trit unpack LUT for IQ1_S / IQ1_M (replaces 20 shift/mask ops per sub-block).
+shared uint s_unp[T == 19u || T == 29u ? 256u : 1u];
 shared uint s_xqa[MAX_NM * 288u];
 shared uint s_xqc[MAX_NM * 288u];
 shared float s_xd[MAX_NM * 72u];
@@ -83,14 +85,9 @@ void load_iq_tables(uint li) {
         for (uint i = li; i < 512u; i += 256u) s_t0[i] = iq3s_grid[i];
     } else if (T == 19u || T == 29u) {
         for (uint i = li; i < 1024u; i += 256u) {
-            uint64_t g0 = iq1s_grid[2u * i], g1 = iq1s_grid[2u * i + 1u];
-            uint p0 = 0u, p1 = 0u;
-            [[unroll]] for (uint j = 0u; j < 8u; j++) {
-                p0 |= ((uint(g0 >> (8u * j)) + 1u) & 3u) << (2u * j);
-                p1 |= ((uint(g1 >> (8u * j)) + 1u) & 3u) << (2u * j);
-            }
-            s_t0[i] = p0 | (p1 << 16u);
+            s_t0[i] = iq1s_packed[i];
         }
+        s_unp[li] = (((li & 3u) | ((li & 0x0Cu) << 6u) | ((li & 0x30u) << 12u) | ((li & 0xC0u) << 18u)) << 3u);
     }
 }
 
@@ -198,10 +195,7 @@ void step_sb_1(U8 w, uint b, uint ib, uint q_base, uint d_idx, inout precise flo
             uint idx = ((qs >> (8u * l)) & 255u) | ((qhn & 7u) << 8u);
             uint off = (qhn & 8u) != 0u ? 0x09090909u : 0x07070707u;
             uint c = (s_t0[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
-            uint c0 = c & 0xFFu, c1 = c >> 8u;
-            uint q0 = (c0 & 3u) | ((c0 & 0x0Cu) << 6u) | ((c0 & 0x30u) << 12u) | ((c0 & 0xC0u) << 18u);
-            uint q1 = (c1 & 3u) | ((c1 & 0x0Cu) << 6u) | ((c1 & 0x30u) << 12u) | ((c1 & 0xC0u) << 18u);
-            uint lo = vsub4(q0 << 3u, off), hi = vsub4(q1 << 3u, off);
+            uint lo = vsub4(s_unp[c & 255u], off), hi = vsub4(s_unp[c >> 8u], off);
             int dp = dotPacked4x8EXT(int(lo), int(s_xqa[q_base + l])) + dotPacked4x8EXT(int(hi), int(s_xqc[q_base + l]));
             if (l < 2u) id0 += dp; else id1 += dp;
         }
@@ -217,10 +211,7 @@ void step_sb_1(U8 w, uint b, uint ib, uint q_base, uint d_idx, inout precise flo
         [[unroll]] for (uint l = 0u; l < 4u; l++) {
             uint idx = ((qs >> (8u * l)) & 255u) | (((qh >> (3u * l)) & 7u) << 8u);
             uint c = (s_t0[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
-            uint c0 = c & 0xFFu, c1 = c >> 8u;
-            uint q0 = (c0 & 3u) | ((c0 & 0x0Cu) << 6u) | ((c0 & 0x30u) << 12u) | ((c0 & 0xC0u) << 18u);
-            uint q1 = (c1 & 3u) | ((c1 & 0x0Cu) << 6u) | ((c1 & 0x30u) << 12u) | ((c1 & 0xC0u) << 18u);
-            uint lo = vsub4(q0 << 3u, off), hi = vsub4(q1 << 3u, off);
+            uint lo = vsub4(s_unp[c & 255u], off), hi = vsub4(s_unp[c >> 8u], off);
             idot += dotPacked4x8EXT(int(lo), int(s_xqa[q_base + l])) + dotPacked4x8EXT(int(hi), int(s_xqc[q_base + l]));
         }
         acc = fma(d * dx, float(idot), acc);
@@ -385,10 +376,7 @@ void step_sb_nm(U8 w, uint b, uint ib, uint q_base, uint d_idx, uint nm, inout p
             uint idx = ((qs >> (8u * l)) & 255u) | ((qhn & 7u) << 8u);
             uint off = (qhn & 8u) != 0u ? 0x09090909u : 0x07070707u;
             uint c = (s_t0[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
-            uint c0 = c & 0xFFu, c1 = c >> 8u;
-            uint q0 = (c0 & 3u) | ((c0 & 0x0Cu) << 6u) | ((c0 & 0x30u) << 12u) | ((c0 & 0xC0u) << 18u);
-            uint q1 = (c1 & 3u) | ((c1 & 0x0Cu) << 6u) | ((c1 & 0x30u) << 12u) | ((c1 & 0xC0u) << 18u);
-            uint lo = vsub4(q0 << 3u, off), hi = vsub4(q1 << 3u, off);
+            uint lo = vsub4(s_unp[c & 255u], off), hi = vsub4(s_unp[c >> 8u], off);
             [[unroll]] for (uint u = 0u; u < MAX_NM; u++) {
                 if (u < nm) {
                     uint qi = u * 288u + q_base + l;
@@ -415,10 +403,7 @@ void step_sb_nm(U8 w, uint b, uint ib, uint q_base, uint d_idx, uint nm, inout p
         [[unroll]] for (uint l = 0u; l < 4u; l++) {
             uint idx = ((qs >> (8u * l)) & 255u) | (((qh >> (3u * l)) & 7u) << 8u);
             uint c = (s_t0[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
-            uint c0 = c & 0xFFu, c1 = c >> 8u;
-            uint q0 = (c0 & 3u) | ((c0 & 0x0Cu) << 6u) | ((c0 & 0x30u) << 12u) | ((c0 & 0xC0u) << 18u);
-            uint q1 = (c1 & 3u) | ((c1 & 0x0Cu) << 6u) | ((c1 & 0x30u) << 12u) | ((c1 & 0xC0u) << 18u);
-            uint lo = vsub4(q0 << 3u, off), hi = vsub4(q1 << 3u, off);
+            uint lo = vsub4(s_unp[c & 255u], off), hi = vsub4(s_unp[c >> 8u], off);
             [[unroll]] for (uint u = 0u; u < MAX_NM; u++) {
                 if (u < nm) {
                     uint qi = u * 288u + q_base + l;

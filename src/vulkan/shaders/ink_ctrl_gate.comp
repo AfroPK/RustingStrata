@@ -2,27 +2,63 @@
 layout(local_size_x = 256) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer F32x2 { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32x2 { uvec2 v[]; };
+layout(constant_id = 1) const uint R_PER_WG = 4u;
 layout(push_constant) uniform P { U16 down; F32 cur; F32 msg; F32 gate; uint nins; uint n; uint rank; uint nt; } p;
 
 // Inkling 2's loop controllers, the gates across nt tokens: workgroup (r_blk, j, tok_blk).
-// Processes up to 4 ranks per workgroup so `cur`/`msg` loads and their RMS norms (`sa`/`sb`) are shared 4x
-// across ranks (4x fewer workgroups and 4x less DRAM read traffic in both prefill and decode).
-shared float s_ab[8 * 32];   // 8 warps x 4 ranks x 4 tokens x {a, b} -> [w][k*8 + t*2 + 0/1]
-shared float s_rms[8 * 8];   // 8 warps x 4 tokens x {sa, sb}
+// R_PER_WG (1, 2, or 4): 4 shares cur/msg 4x during prefill; 1 or 2 fills all 40+ CUs with lower VGPRs during decode.
+shared float s_ab[8 * R_PER_WG * 8]; // 8 warps x R_PER_WG ranks x 4 tokens x {a, b}
+shared float s_rms[8 * 8];           // 8 warps x 4 tokens x {sa, sb}
 
 void main() {
-    uint r0 = gl_WorkGroupID.x * 4u, j = gl_WorkGroupID.y, tb = gl_WorkGroupID.z * 4u, count = gl_NumWorkGroups.y;
-    uint rcnt = min(4u, p.rank - r0);
+    uint r0 = gl_WorkGroupID.x * R_PER_WG, j = gl_WorkGroupID.y, tb = gl_WorkGroupID.z * 4u, count = gl_NumWorkGroups.y;
+    uint rcnt = min(R_PER_WG, p.rank - r0);
     uint jin = min(j, p.nins - 1u);
     uint cnt = min(4u, p.nt - tb);
     uint tid = gl_LocalInvocationID.x;
-    float a[4][4], b[4][4];
+    float a[R_PER_WG][4], b[R_PER_WG][4];
     float sa[4] = float[4](0.0, 0.0, 0.0, 0.0);
     float sb[4] = float[4](0.0, 0.0, 0.0, 0.0);
-    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+    [[unroll]] for (uint k = 0u; k < R_PER_WG; k++) {
         [[unroll]] for (uint t = 0u; t < 4u; t++) { a[k][t] = 0.0; b[k][t] = 0.0; }
     }
-    if ((p.n & 1u) == 0u) {
+    bool aligned4 = ((p.n & 3u) == 0u)
+        && (((uint(uint64_t(p.cur)) | uint(uint64_t(p.msg))) & 15u) == 0u)
+        && ((uint(uint64_t(p.down)) & 7u) == 0u);
+    if (aligned4) {
+        uint n4 = p.n >> 2u;
+        F32x4 c4 = F32x4(uint64_t(p.cur));
+        F32x4 m4 = F32x4(uint64_t(p.msg));
+        uint64_t base_d = uint64_t(p.down) + uint64_t((j * p.rank + r0) * 2u * p.n) * 2ul;
+        uint64_t stride_d = uint64_t(2u * p.n) * 2ul;
+        for (uint i = tid; i < n4; i += 256u) {
+            vec4 cv[4], mv[4];
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                if (t < cnt) {
+                    cv[t] = c4.v[(jin * p.nt + tb + t) * n4 + i];
+                    mv[t] = m4.v[(j * p.nt + tb + t) * n4 + i];
+                    sa[t] += dot(cv[t], cv[t]);
+                    sb[t] += dot(mv[t], mv[t]);
+                }
+            }
+            [[unroll]] for (uint k = 0u; k < R_PER_WG; k++) {
+                if (k < rcnt) {
+                    uvec2 pd0 = U32x2(base_d + uint64_t(k) * stride_d).v[i];
+                    uvec2 pd1 = U32x2(base_d + uint64_t(k) * stride_d + uint64_t(p.n) * 2ul).v[i];
+                    vec4 wd0 = vec4(unpackHalf2x16(pd0.x), unpackHalf2x16(pd0.y));
+                    vec4 wd1 = vec4(unpackHalf2x16(pd1.x), unpackHalf2x16(pd1.y));
+                    [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                        if (t < cnt) {
+                            a[k][t] += dot(wd0, cv[t]);
+                            b[k][t] += dot(wd1, mv[t]);
+                        }
+                    }
+                }
+            }
+        }
+    } else if ((p.n & 1u) == 0u) {
         uint n2 = p.n >> 1u;
         F32x2 c2 = F32x2(uint64_t(p.cur));
         F32x2 m2 = F32x2(uint64_t(p.msg));
@@ -38,7 +74,7 @@ void main() {
                     sb[t] = fma(mv[t].x, mv[t].x, fma(mv[t].y, mv[t].y, sb[t]));
                 }
             }
-            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            [[unroll]] for (uint k = 0u; k < R_PER_WG; k++) {
                 if (k < rcnt) {
                     U32 d0 = U32(base_d + uint64_t(k) * stride_d);
                     U32 d1 = U32(base_d + uint64_t(k) * stride_d + uint64_t(p.n) * 2ul);
@@ -64,7 +100,7 @@ void main() {
                     sb[t] = fma(mv[t], mv[t], sb[t]);
                 }
             }
-            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            [[unroll]] for (uint k = 0u; k < R_PER_WG; k++) {
                 if (k < rcnt) {
                     uint wo = (j * p.rank + r0 + k) * 2u * p.n;
                     float wd0 = unpackHalf2x16(uint(p.down.v[wo + i])).x;
@@ -88,12 +124,12 @@ void main() {
                 s_rms[w * 8u + t * 2u] = wsa;
                 s_rms[w * 8u + t * 2u + 1u] = wsb;
             }
-            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            [[unroll]] for (uint k = 0u; k < R_PER_WG; k++) {
                 if (k < rcnt) {
                     float wa = W64 ? warp_sum(a[k][t]) : subgroupAdd(a[k][t]);
                     float wb = W64 ? warp_sum(b[k][t]) : subgroupAdd(b[k][t]);
                     if (lane == 0u) {
-                        uint o = w * 32u + k * 8u + t * 2u;
+                        uint o = w * (R_PER_WG * 8u) + k * 8u + t * 2u;
                         s_ab[o] = wa;
                         s_ab[o + 1u] = wb;
                     }
@@ -102,13 +138,13 @@ void main() {
         }
     }
     barrier();
-    if (tid < 16u) {
+    if (tid < R_PER_WG * 4u) {
         uint k = tid >> 2u, t = tid & 3u;
         if (k < rcnt && t < cnt) {
             float inv_n = fdiv(1.0, float(p.n));
             float at = 0.0, bt = 0.0, sat = 0.0, sbt = 0.0;
             [[unroll]] for (uint m = 0u; m < 8u; m++) {
-                uint oa = m * 32u + k * 8u + t * 2u;
+                uint oa = m * (R_PER_WG * 8u) + k * 8u + t * 2u;
                 uint or_ = m * 8u + t * 2u;
                 at += s_ab[oa]; bt += s_ab[oa + 1u];
                 sat += s_rms[or_]; sbt += s_rms[or_ + 1u];

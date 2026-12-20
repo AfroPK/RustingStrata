@@ -375,7 +375,7 @@ uint shfl32(uint v, uint src) { return subgroupShuffle(v, W64 ? ((gl_SubgroupInv
 // `full` is true for whole 256-element super-blocks; partial tail super-blocks keep the scalar per-lane path.
 // `q6k_sb` controls whether Q6_K uses shfl32 (false when x is cached in LDS to avoid RDNA2 LDS/bpermute contention).
 void qw_sb_opt(U8 w, uint b, uint sub, bool full, bool q6k_sb, out uint lo, out uint hi, out float d, out float m) {
-    if (full && T == 2) {  // Q4_0 (144 bytes = 36 uint32 words): 1.125 coalesced U32 loads/lane + uniform shfl32
+    if (full && q6k_sb && T == 2) {  // Q4_0 (144 bytes = 36 uint32 words): 1.125 coalesced U32 loads/lane + uniform shfl32
         m = 0.0;
         uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
         bool off2 = (addr & 2ul) != 0ul;

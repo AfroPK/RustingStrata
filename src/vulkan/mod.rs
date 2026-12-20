@@ -83,6 +83,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_commit_verify", include_bytes!("spv/ink_commit_verify.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
     ("ink_conv_batch", include_bytes!("spv/ink_conv_batch.spv")),
+    ("ink_conv_clip_kv", include_bytes!("spv/ink_conv_clip_kv.spv")),
     ("ink_conv_fused", include_bytes!("spv/ink_conv_fused.spv")),
     ("ink_ctrl_gate", include_bytes!("spv/ink_ctrl_gate.spv")),
     ("ink_ctrl_out", include_bytes!("spv/ink_ctrl_out.spv")),
@@ -134,6 +135,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("ink_attn_verify_1p", include_bytes!("spv/ink_attn_verify_1p_nofp64.spv")),
     ("ink_attn_verify_merge", include_bytes!("spv/ink_attn_verify_merge_nofp64.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp64.spv")),
+    ("ink_conv_clip_kv", include_bytes!("spv/ink_conv_clip_kv_nofp64.spv")),
     ("ink_mix_norm_q", include_bytes!("spv/ink_mix_norm_q_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate_nofp64.spv")),
@@ -184,6 +186,18 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
     add("ksigns_iq2xs", "Tab32", le32(&KSIGNS_IQ2XS.map(u32::from)));
     add("kvalues_iq4nl", "TabI", KVALUES_IQ4NL.iter().flat_map(|&x| i32::from(x).to_le_bytes()).collect());
     add("tq_lut", "TabF", crate::quant::TQ_LUT.iter().flatten().flat_map(|x| x.to_le_bytes()).collect());
+    // Pre-packed 2-bit-per-trit IQ1_S/IQ1_M grid (1024 x u32 = 4 KB) so moe_gemv_iq8 loads it with 4 coalesced u32 reads.
+    let iq1s_packed: Vec<u32> = IQ1S_GRID.chunks_exact(2).map(|pair| {
+        let pack8 = |v: u64| -> u32 {
+            let mut p = 0u32;
+            for j in 0..8 {
+                p |= ((((v >> (8 * j)) & 0xFF) as u32).wrapping_add(1) & 3) << (2 * j);
+            }
+            p
+        };
+        pack8(pair[0]) | (pack8(pair[1]) << 16)
+    }).collect();
+    add("iq1s_packed", "Tab32", le32(&iq1s_packed));
     (b, g)
 }
 
@@ -2018,7 +2032,11 @@ impl Backend for Vk {
     }
     fn ink_ctrl_n(&self, down: u64, gain: u64, forget: u64, cur: u64, nins: usize, msg: u64, gate: u64, out: u64, n: usize, rank: usize, count: usize, nt: usize) -> anyhow::Result<()> {
         let tb = nt.div_ceil(4);
-        self.run("ink_ctrl_gate", &[], [rank.div_ceil(4), count, tb], &[&down, &cur, &msg, &gate, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])?;
+        // Decode FFN (nt <= 4, count == 1, rank == 64): R_PER_WG=1 launches 64 WGs across 40+ CUs (1.54x faster than 16 WGs).
+        // Q/K/V (count == 3 -> 48 WGs) and prefill (nt > 4) keep R_PER_WG=4 for 4x cur/msg reuse.
+        let rpw: u32 = if nt <= 4 && count == 1 { 1 } else { 4 };
+        let gate_spec: &[u32] = if rpw == 4 { &[] } else { &[0u32, rpw] };
+        self.run("ink_ctrl_gate", gate_spec, [rank.div_ceil(rpw as usize), count, tb], &[&down, &cur, &msg, &gate, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])?;
         self.run("ink_ctrl_out", &[], [n.div_ceil(64), count, tb], &[&gain, &forget, &gate, &cur, &msg, &out, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])
     }
     fn ink_conv(&self, cur: u64, w: u64, taps: u64, hist: u64, out: u64, n: usize, n_conv: usize, per: usize) -> anyhow::Result<()> {
@@ -2092,6 +2110,22 @@ impl Backend for Vk {
             &x, &scale, &dst, &pos_ptr, &(w as u32), &thr, &eps, &mul,
             &0u32, &(ring as u32), &0u32, &log_alpha, &fl, &1u32,
         ])
+    }
+    fn ink_conv_clip_kv(
+        &self, cur: u64, w: u64, taps: u64, hist: u64, conv_log: u64, dst: u64, pos_ptr: u64,
+        nkv: usize, hd: usize, nc: usize, nt: usize, thr: f32, eps: f32,
+        dst_at0: usize, dst_ring: usize, which: u32,
+    ) -> anyhow::Result<bool> {
+        if hd != 128 || nc != 4 || nt == 0 || dst == 0 {
+            return Ok(false);
+        }
+        let kw = nkv * hd;
+        let ring = dst_ring.max(1);
+        self.run("ink_conv_clip_kv", &[], [nkv, 1, 1], &[
+            &cur, &w, &taps, &hist, &conv_log, &dst, &pos_ptr,
+            &(kw as u32), &(nt as u32), &thr, &eps, &(dst_at0 as u32), &(ring as u32), &which,
+        ])?;
+        Ok(true)
     }
     fn ink_attn(&self, q: u64, r: u64, sink: u64, gate: u64, k: u64, v: u64, bias: u64, sc: u64, out: u64, rows: usize, at: usize, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize) -> anyhow::Result<()> {
         let chunks = rows.div_ceil(64);
@@ -2199,7 +2233,7 @@ impl Backend for Vk {
             ])?;
             return Ok(Some(xq));
         }
-        let (nt_blk, gx) = if nt == 3 && g == 3 && win == 0 && splits >= 32 { (3u32, nkv) } else { (1u32, nkv * nt) };
+        let (nt_blk, gx) = if nt == 3 && g == 3 && splits >= 8 { (3u32, nkv) } else { (1u32, nkv * nt) };
         self.run("ink_attn_verify", &[0, g as u32, nt_blk], [gx, splits, 1], &[
             &q, &r, &sink, &kc, &vc, &kc_new, &vc_new, &bias, &sc, &pos_ptr,
             &(pos as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
@@ -2259,7 +2293,7 @@ impl Backend for Vk {
                 return Ok(xq);
             }
             let sp = splits.max(1);
-            let (nt_blk, gx) = if bs == 3 && g == 3 && window == 0 && sp >= 32 { (3u32, n_head_kv) } else { (1u32, n_head_kv * bs) };
+            let (nt_blk, gx) = if bs == 3 && g == 3 && sp >= 8 { (3u32, n_head_kv) } else { (1u32, n_head_kv * bs) };
             self.run("dspark_attn", &[0u32, g as u32, nt_blk], [gx, sp, 1], &[
                 &q, &kc, &vc, &scratch, &step_full,
                 &(bs as u32), &(n_head as u32), &(n_head_kv as u32), &(window as u32), &scale,
@@ -2597,23 +2631,17 @@ impl Vk {
             return (4, 0); // register-only fast path in gemv_q
         }
         let has_tbl = matches!(ty, GgmlType::IQ1S | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S);
-        if has_tbl || cols < 1024 || cols > 3072 || nt > 8 { return (1, 0); }
+        // On RDNA2, Q6_K disables shfl32 and 2x unroll under XLDS, so non-XLDS (387 GB/s) beats XLDS (300 GB/s)
+        // on dense projections (<= 16384 rows); keep XLDS RPW=4 only for huge LM heads (> 16384 rows).
+        if has_tbl || (ty == GgmlType::Q6K && tot_rows <= 16384) || cols < 1024 || cols > 3072 || nt > 8 { return (1, 0); }
         let has_min = matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q2K | GgmlType::Q4K | GgmlType::Q5K);
-        let xlds = if cols <= 2304 {
-            if tot_rows >= 6144 && (nt <= 4 || (!has_min && nt <= 8 && self.0.smem_limit >= 24576)) {
-                1u32
-            } else if nt >= 2 && nt <= 4 && (has_min || tot_rows >= 2048) {
-                1u32
-            } else {
-                0u32
-            }
+        let xlds = if cols <= 2304
+            && ((tot_rows >= 6144 && (nt <= 4 || (!has_min && nt <= 8 && self.0.smem_limit >= 24576)))
+                || (has_min && nt >= 2 && nt <= 4))
+        {
+            1u32
         } else {
-            // 2304 < cols <= 3072: only MIN types benefit from precomputed s_msx at <=3072 rows
-            if has_min && nt >= 2 && nt <= 4 && self.0.smem_limit >= 24576 {
-                2u32
-            } else {
-                0u32
-            }
+            0u32
         };
         if xlds == 0 { return (1, 0); }
         let rpw = if tot_rows >= 6144 { 4u32 } else if tot_rows >= 2048 { 2u32 } else { 1u32 };
@@ -2659,7 +2687,8 @@ impl Vk {
         {
             let tbl_bytes = match ty {
                 GgmlType::IQ2S => 8192usize,
-                GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ1M => 4096,
+                GgmlType::IQ1S | GgmlType::IQ1M => 5120,
+                GgmlType::IQ2XS => 4096,
                 GgmlType::IQ3S | GgmlType::IQ2XXS => 2048,
                 GgmlType::IQ3XXS => 1024,
                 _ => 0,
@@ -4029,7 +4058,7 @@ mod tests {
                     line.push_str(&format!(" {lbl}={:5.1}us", t0.elapsed().as_secs_f64() * 1e6 / 100.0));
                 }
             }
-            for &sp in &[16usize, 32, 64, 128] {
+            for &sp in &[8usize, 16, 32, 64, 128] {
                 for _ in 0..5 {
                     vk.ink_attn_verify(q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_b.addr(), vc_b.addr(), 0, 0, bias_b.addr(), sc_b.addr(), out_b.addr(), xq_b.addr(), 0, pos, nt, nh, nkv, hd, nr, ext, max_pos + nt, 0, sp).unwrap();
                 }
@@ -4072,7 +4101,7 @@ mod tests {
                 vk.sync().unwrap();
                 line.push_str(&format!(" {lbl}={:5.1}us", t0.elapsed().as_secs_f64() * 1e6 / 100.0));
             }
-            for &sp in &[16usize, 32, 64, 128] {
+            for &sp in &[8usize, 16, 32, 64, 128] {
                 for _ in 0..5 {
                     vk.dspark_attn_q(q_b.addr(), kc_b.addr(), vc_b.addr(), out_b.addr(), sc_b.addr(), step_b.addr(), nh, nkv, hd, scale, nt, xq_b.addr(), 0, sp).unwrap();
                 }
@@ -4166,6 +4195,28 @@ mod tests {
         }
         vk.sync().unwrap();
         eprintln!("  ink_route_compact g1:   {:.2} us", t0.elapsed().as_secs_f64() * 1e6 / 200.0);
+
+        let down_b = vk.alloc(3 * 64 * 2 * 2304 * 2).unwrap();
+        let msg_b = vk.alloc(3 * nt * 2304 * 4).unwrap();
+        let gate_b2 = vk.alloc(nt * 3 * 64 * 4).unwrap();
+        for &cnt in &[1usize, 3usize] {
+            let mut line = format!("  ink_ctrl_gate c={cnt} nt={nt}:");
+            for &rpw in &[1u32, 2, 4] {
+                let spec: &[u32] = if rpw == 4 { &[] } else { &[0u32, rpw] };
+                let gx = 64usize.div_ceil(rpw as usize);
+                for _ in 0..20 {
+                    vk.run("ink_ctrl_gate", spec, [gx, cnt, 1], &[&down_b.addr(), &cur_b.addr(), &msg_b.addr(), &gate_b2.addr(), &1u32, &2304u32, &64u32, &(nt as u32)]).unwrap();
+                }
+                vk.sync().unwrap();
+                let t0 = std::time::Instant::now();
+                for _ in 0..200 {
+                    vk.run("ink_ctrl_gate", spec, [gx, cnt, 1], &[&down_b.addr(), &cur_b.addr(), &msg_b.addr(), &gate_b2.addr(), &1u32, &2304u32, &64u32, &(nt as u32)]).unwrap();
+                }
+                vk.sync().unwrap();
+                line.push_str(&format!(" r{rpw}={:.2}us", t0.elapsed().as_secs_f64() * 1e6 / 200.0));
+            }
+            eprintln!("{line}");
+        }
     }
 
     #[test]
@@ -4490,6 +4541,72 @@ mod tests {
                 let o_diff = or.iter().zip(&og).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 assert!(o_diff <= 1e-4, "deltanet_chunk out mismatch t={t} ilv={ilv} dtb={with_dtb} max_diff={o_diff}");
             }
+        }
+    }
+
+    #[test]
+    fn vulkan_ink_conv_clip_kv_matches_ref() {
+        let Ok(vk) = Vk::new_kv(0, 2, 2) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let mut s = 0x5151_2345_6789_abcdu64;
+        let mut rf = |scale: f32| -> f32 {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * scale
+        };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_u8 = |b: &Buf, n: usize| -> Vec<u8> { let mut o = vec![0u8; n]; vk.dtoh(b, 0, &mut o).unwrap(); o };
+        let (nkv, hd, nc, nt) = (8usize, 128usize, 4usize, 3usize);
+        let kw = nkv * hd;
+        let kv_row_bytes = 2 * vk.kv_words(kw, hd);
+        for &(which, has_taps, use_pos_ptr) in &[(0u32, true, false), (1u32, true, false), (0u32, false, true), (1u32, false, true)] {
+            let cur_v: Vec<f32> = (0..nt * kw).map(|_| rf(2.0)).collect();
+            let w_v: Vec<f32> = (0..kw * nc).map(|_| rf(0.5)).collect();
+            let taps_v: Vec<f32> = (0..nt * nkv * nc).map(|_| rf(0.5)).collect();
+            let hist_v: Vec<f32> = (0..(nc - 1) * kw).map(|_| rf(1.5)).collect();
+            let cur_b = vk.alloc(cur_v.len() * 4).unwrap();
+            let w_b = vk.alloc(w_v.len() * 4).unwrap();
+            let taps_b = vk.alloc(taps_v.len() * 4).unwrap();
+            let h_ref = vk.alloc(hist_v.len() * 4).unwrap();
+            let h_got = vk.alloc(hist_v.len() * 4).unwrap();
+            let log_ref = vk.alloc(nt * kw * 4).unwrap();
+            let log_got = vk.alloc(nt * kw * 4).unwrap();
+            let tmp_b = vk.alloc(nt * kw * 4).unwrap();
+            let ring = if use_pos_ptr { 16usize } else { nt };
+            let pos0 = if use_pos_ptr { 14usize } else { 0usize };
+            let pos_b = vk.alloc(4).unwrap();
+            vk.htod(&(pos0 as i32).to_le_bytes(), &pos_b, 0).unwrap();
+            let dst_ref = vk.alloc(ring * kv_row_bytes).unwrap();
+            let dst_got = vk.alloc(ring * kv_row_bytes).unwrap();
+            vk.memset(&dst_ref).unwrap();
+            vk.memset(&dst_got).unwrap();
+            vk.htod(to_bytes(&cur_v), &cur_b, 0).unwrap();
+            vk.htod(to_bytes(&w_v), &w_b, 0).unwrap();
+            vk.htod(to_bytes(&taps_v), &taps_b, 0).unwrap();
+            vk.htod(to_bytes(&hist_v), &h_ref, 0).unwrap();
+            vk.htod(to_bytes(&hist_v), &h_got, 0).unwrap();
+
+            let taps_a = if has_taps { taps_b.addr() } else { 0 };
+            let (thr, eps) = if which == 0 { (5.0f32, 0.0f32) } else { (0.0f32, 1e-6f32) };
+            vk.ink_conv_fused(cur_b.addr(), 0, w_b.addr(), taps_a, h_ref.addr(), log_ref.addr(), tmp_b.addr(), 0, kw, nc, hd, nt, 0).unwrap();
+            if which == 0 {
+                if use_pos_ptr {
+                    vk.ink_clip_pos(tmp_b.addr(), 0, hd, nkv, nt, thr, eps, 1.0, dst_ref.addr(), ring, pos_b.addr(), 0.0, 1.0).unwrap();
+                } else {
+                    vk.ink_clip_n(tmp_b.addr(), 0, hd, nkv, nt, thr, eps, 1.0, dst_ref.addr(), pos0, ring, 0, 0.0, 1.0).unwrap();
+                }
+            } else if use_pos_ptr {
+                vk.ink_clip_pos_v(tmp_b.addr(), 0, hd, nkv, nt, thr, eps, 1.0, dst_ref.addr(), ring, pos_b.addr(), 0.0, 1.0).unwrap();
+            } else {
+                vk.ink_clip_n_v(tmp_b.addr(), 0, hd, nkv, nt, thr, eps, 1.0, dst_ref.addr(), pos0, ring, 0, 0.0, 1.0).unwrap();
+            }
+            assert!(vk.ink_conv_clip_kv(
+                cur_b.addr(), w_b.addr(), taps_a, h_got.addr(), log_got.addr(), dst_got.addr(),
+                if use_pos_ptr { pos_b.addr() } else { 0 }, nkv, hd, nc, nt, thr, eps,
+                if use_pos_ptr { 0 } else { pos0 }, ring, which,
+            ).unwrap());
+            assert_eq!(read_u8(&h_got, hist_v.len() * 4), read_u8(&h_ref, hist_v.len() * 4), "hist mismatch");
+            assert_eq!(read_u8(&log_got, nt * kw * 4), read_u8(&log_ref, nt * kw * 4), "log mismatch");
+            assert_eq!(read_u8(&dst_got, ring * kv_row_bytes), read_u8(&dst_ref, ring * kv_row_bytes),
+                "kv dst mismatch which={which} taps={has_taps} pos_ptr={use_pos_ptr}");
         }
     }
 }
