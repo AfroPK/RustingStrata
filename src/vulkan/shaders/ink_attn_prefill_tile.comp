@@ -2,8 +2,8 @@
 // Tiled Flash-style Inkling 2 causal prefill attention (hd = 128, non-turbo KV).
 // 1024 threads (32 logical warps): each warp owns 1 query token across all G (1..=4) query heads of 1 KV head,
 // so 32 queries x G heads = up to 128 tasks share 1 LDS tile of 64 K/V rows (32 KB LDS total).
-// Cuts global KV reads by 32*G (128x for G=4) vs 1-query-per-warp ink_attn_prefill, uses vectorized packed-FP16 Q4
-// dequantization and single-exp2 online softmax, and skips rel_bias completely on tiles with dist >= ext.
+// Uses vectorized packed-FP16 Q4 dequantization and a 2-pass warp-register tile-max 1-exp2 online softmax
+// (two 32-key sub-tiles per 64-key tile: 32x fewer exp2 ops and 32x fewer accumulator rescales).
 layout(local_size_x = 1024) in;
 #include "common.glsl"
 
@@ -54,6 +54,7 @@ uvec2 ld_kv4_v_u2(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stri
 void main() {
     uint w = WARP;
     uint lane = LANE;
+    uint base = gl_SubgroupInvocationID & ~31u;
     uint col = lane * 4u;
     uint kh = gl_WorkGroupID.y;
     uint q0 = gl_WorkGroupID.x * 32u;
@@ -121,56 +122,79 @@ void main() {
         uint r_lo = (my_start > k0) ? (my_start - k0) : 0u;
         uint r_hi = (q_pos >= k0) ? min(64u, q_pos - k0 + 1u) : 0u;
         if (r_lo >= r_hi) continue;
-        uint max_k = k0 + r_hi - 1u;
-        bool no_rel = (p.ext == 0u) || (q_pos >= max_k + p.ext);
-        if (no_rel) {
-            for (uint r = r_lo; r < r_hi; r++) {
-                uvec2 ku = sk[r * 32u + lane];
-                vec4 kv = vec4(unpackHalf2x16(ku.x), unpackHalf2x16(ku.y));
-                uvec2 vu = sv[r * 32u + lane];
-                vec4 vv = vec4(unpackHalf2x16(vu.x), unpackHalf2x16(vu.y));
-                [[unroll]] for (uint g = 0u; g < G; g++) {
-                    float s = dot(qv[g], kv);
-                    s = W64 ? warp_sum(s) : subgroupAdd(s);
-                    float logit = s - sink_v[g];
-                    float mn = max(m[g], logit);
-                    float c = exp2(m[g] - mn);
-                    float e = exp2(logit - mn);
-                    l[g] = fma(l[g], c, e);
-                    acc[g] = fma(vec4(e), vv, acc[g] * c);
-                    m[g] = mn;
+
+        for (uint sub0 = 0u; sub0 < 64u; sub0 += 32u) {
+            uint s_lo = r_lo > sub0 ? r_lo - sub0 : 0u;
+            uint s_hi = r_hi > sub0 ? min(32u, r_hi - sub0) : 0u;
+            if (s_lo >= s_hi) continue;
+
+            float s_reg[G];
+            float tile_m[G];
+            [[unroll]] for (uint g = 0u; g < G; g++) {
+                s_reg[g] = 0.0;
+                tile_m[g] = uintBitsToFloat(0xff800000u);
+            }
+
+            uint max_k = k0 + sub0 + s_hi - 1u;
+            bool no_rel = (p.ext == 0u) || (q_pos >= max_k + p.ext);
+            if (no_rel) {
+                for (uint r_sub = s_lo; r_sub < s_hi; r_sub++) {
+                    uvec2 ku = sk[(sub0 + r_sub) * 32u + lane];
+                    vec4 kv = vec4(unpackHalf2x16(ku.x), unpackHalf2x16(ku.y));
+                    [[unroll]] for (uint g = 0u; g < G; g++) {
+                        float s = dot(qv[g], kv);
+                        float logit = (W64 ? warp_sum(s) : subgroupAdd(s)) - sink_v[g];
+                        if (lane == r_sub) s_reg[g] = logit;
+                        tile_m[g] = max(tile_m[g], logit);
+                    }
+                }
+            } else {
+                for (uint r_sub = s_lo; r_sub < s_hi; r_sub++) {
+                    uint r = sub0 + r_sub;
+                    uint dist = q_pos - (k0 + r);
+                    bool use_b = dist < p.ext;
+                    float bv = (use_b && p.nr <= 32u && lane < p.nr) ? p.bias.v[dist * p.nr + lane] : 0.0;
+                    uvec2 ku = sk[r * 32u + lane];
+                    vec4 kv = vec4(unpackHalf2x16(ku.x), unpackHalf2x16(ku.y));
+                    [[unroll]] for (uint g = 0u; g < G; g++) {
+                        float s = dot(qv[g], kv);
+                        float b = 0.0;
+                        if (use_b) {
+                            if (p.nr <= 32u) {
+                                b = r_reg[g] * bv;
+                            } else {
+                                uint h = kh * G + g;
+                                for (uint c = lane; c < p.nr; c += 32u)
+                                    b += (p.r.v[(t * p.nh + h) * p.nr + c] * LOG2E) * p.bias.v[dist * p.nr + c];
+                            }
+                        }
+                        float logit = (W64 ? warp_sum(s + b) : subgroupAdd(s + b)) - sink_v[g];
+                        if (lane == r_sub) s_reg[g] = logit;
+                        tile_m[g] = max(tile_m[g], logit);
+                    }
                 }
             }
-        } else {
-            for (uint r = r_lo; r < r_hi; r++) {
-                uint k = k0 + r;
-                uint dist = q_pos - k;
-                bool use_b = dist < p.ext;
-                float bv = (use_b && p.nr <= 32u && lane < p.nr) ? p.bias.v[dist * p.nr + lane] : 0.0;
-                uvec2 ku = sk[r * 32u + lane];
-                vec4 kv = vec4(unpackHalf2x16(ku.x), unpackHalf2x16(ku.y));
-                uvec2 vu = sv[r * 32u + lane];
+
+            // Single tile-level softmax update per 32-key sub-tile (1 rescale + 1 parallel exp2 across 32 lanes).
+            bool lane_on = (lane >= s_lo) && (lane < s_hi);
+            float w_lane[G];
+            [[unroll]] for (uint g = 0u; g < G; g++) {
+                float mn = max(m[g], tile_m[g]);
+                float c = exp2(m[g] - mn);
+                w_lane[g] = lane_on ? exp2(s_reg[g] - mn) : 0.0;
+                float tl = W64 ? warp_sum(w_lane[g]) : subgroupAdd(w_lane[g]);
+                l[g] = fma(l[g], c, tl);
+                acc[g] *= c;
+                m[g] = mn;
+            }
+
+            // Pass 2: pure FMA V accumulation using shuffled softmax weights.
+            for (uint r_sub = s_lo; r_sub < s_hi; r_sub++) {
+                uvec2 vu = sv[(sub0 + r_sub) * 32u + lane];
                 vec4 vv = vec4(unpackHalf2x16(vu.x), unpackHalf2x16(vu.y));
                 [[unroll]] for (uint g = 0u; g < G; g++) {
-                    float s = dot(qv[g], kv);
-                    float b = 0.0;
-                    if (use_b) {
-                        if (p.nr <= 32u) {
-                            b = r_reg[g] * bv;
-                        } else {
-                            uint h = kh * G + g;
-                            for (uint c = lane; c < p.nr; c += 32u)
-                                b += (p.r.v[(t * p.nh + h) * p.nr + c] * LOG2E) * p.bias.v[dist * p.nr + c];
-                        }
-                    }
-                    float sb = W64 ? warp_sum(s + b) : subgroupAdd(s + b);
-                    float logit = sb - sink_v[g];
-                    float mn = max(m[g], logit);
-                    float c = exp2(m[g] - mn);
-                    float e = exp2(logit - mn);
-                    l[g] = fma(l[g], c, e);
-                    acc[g] = fma(vec4(e), vv, acc[g] * c);
-                    m[g] = mn;
+                    float e = W64 ? subgroupShuffle(w_lane[g], base + r_sub) : subgroupShuffle(w_lane[g], r_sub);
+                    acc[g] = fma(vec4(e), vv, acc[g]);
                 }
             }
         }

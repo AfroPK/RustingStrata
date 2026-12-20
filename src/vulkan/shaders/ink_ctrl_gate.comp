@@ -4,52 +4,77 @@ layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer F32x2 { vec2 v[]; };
 layout(push_constant) uniform P { U16 down; F32 cur; F32 msg; F32 gate; uint nins; uint n; uint rank; uint nt; } p;
 
-// Inkling 2's loop controllers, the gates across nt tokens: workgroup (r, j, tok_blk).
-// Vectorized f16x2/f32x2 loads + single-barrier 16-float reduction across all 4 tokens.
-shared float s_red[8 * 16];
+// Inkling 2's loop controllers, the gates across nt tokens: workgroup (r_blk, j, tok_blk).
+// Processes up to 4 ranks per workgroup so `cur`/`msg` loads and their RMS norms (`sa`/`sb`) are shared 4x
+// across ranks (4x fewer workgroups and 4x less DRAM read traffic in both prefill and decode).
+shared float s_ab[8 * 32];   // 8 warps x 4 ranks x 4 tokens x {a, b} -> [w][k*8 + t*2 + 0/1]
+shared float s_rms[8 * 8];   // 8 warps x 4 tokens x {sa, sb}
 
 void main() {
-    uint r = gl_WorkGroupID.x, j = gl_WorkGroupID.y, tb = gl_WorkGroupID.z * 4u, count = gl_NumWorkGroups.y;
-    uint wo = (j * p.rank + r) * 2u * p.n;
+    uint r0 = gl_WorkGroupID.x * 4u, j = gl_WorkGroupID.y, tb = gl_WorkGroupID.z * 4u, count = gl_NumWorkGroups.y;
+    uint rcnt = min(4u, p.rank - r0);
     uint jin = min(j, p.nins - 1u);
     uint cnt = min(4u, p.nt - tb);
     uint tid = gl_LocalInvocationID.x;
-    float a[4] = float[4](0.0, 0.0, 0.0, 0.0);
-    float b[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float a[4][4], b[4][4];
     float sa[4] = float[4](0.0, 0.0, 0.0, 0.0);
     float sb[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        [[unroll]] for (uint t = 0u; t < 4u; t++) { a[k][t] = 0.0; b[k][t] = 0.0; }
+    }
     if ((p.n & 1u) == 0u) {
         uint n2 = p.n >> 1u;
-        U32 d0 = U32(uint64_t(p.down) + uint64_t(wo) * 2ul);
-        U32 d1 = U32(uint64_t(p.down) + uint64_t(wo + p.n) * 2ul);
         F32x2 c2 = F32x2(uint64_t(p.cur));
         F32x2 m2 = F32x2(uint64_t(p.msg));
+        uint64_t base_d = uint64_t(p.down) + uint64_t((j * p.rank + r0) * 2u * p.n) * 2ul;
+        uint64_t stride_d = uint64_t(2u * p.n) * 2ul;
         for (uint i = tid; i < n2; i += 256u) {
-            vec2 wd0 = unpackHalf2x16(d0.v[i]);
-            vec2 wd1 = unpackHalf2x16(d1.v[i]);
+            vec2 cv[4], mv[4];
             [[unroll]] for (uint t = 0u; t < 4u; t++) {
                 if (t < cnt) {
-                    vec2 cv = c2.v[(jin * p.nt + tb + t) * n2 + i];
-                    vec2 mv = m2.v[(j * p.nt + tb + t) * n2 + i];
-                    a[t] = fma(wd0.x, cv.x, fma(wd0.y, cv.y, a[t]));
-                    b[t] = fma(wd1.x, mv.x, fma(wd1.y, mv.y, b[t]));
-                    sa[t] = fma(cv.x, cv.x, fma(cv.y, cv.y, sa[t]));
-                    sb[t] = fma(mv.x, mv.x, fma(mv.y, mv.y, sb[t]));
+                    cv[t] = c2.v[(jin * p.nt + tb + t) * n2 + i];
+                    mv[t] = m2.v[(j * p.nt + tb + t) * n2 + i];
+                    sa[t] = fma(cv[t].x, cv[t].x, fma(cv[t].y, cv[t].y, sa[t]));
+                    sb[t] = fma(mv[t].x, mv[t].x, fma(mv[t].y, mv[t].y, sb[t]));
+                }
+            }
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                if (k < rcnt) {
+                    U32 d0 = U32(base_d + uint64_t(k) * stride_d);
+                    U32 d1 = U32(base_d + uint64_t(k) * stride_d + uint64_t(p.n) * 2ul);
+                    vec2 wd0 = unpackHalf2x16(d0.v[i]);
+                    vec2 wd1 = unpackHalf2x16(d1.v[i]);
+                    [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                        if (t < cnt) {
+                            a[k][t] = fma(wd0.x, cv[t].x, fma(wd0.y, cv[t].y, a[k][t]));
+                            b[k][t] = fma(wd1.x, mv[t].x, fma(wd1.y, mv[t].y, b[k][t]));
+                        }
+                    }
                 }
             }
         }
     } else {
         for (uint i = tid; i < p.n; i += 256u) {
-            float wd0 = unpackHalf2x16(uint(p.down.v[wo + i])).x;
-            float wd1 = unpackHalf2x16(uint(p.down.v[wo + p.n + i])).x;
+            float cv[4], mv[4];
             [[unroll]] for (uint t = 0u; t < 4u; t++) {
                 if (t < cnt) {
-                    float c = p.cur.v[(jin * p.nt + tb + t) * p.n + i];
-                    float m = p.msg.v[(j * p.nt + tb + t) * p.n + i];
-                    a[t] = fma(wd0, c, a[t]);
-                    b[t] = fma(wd1, m, b[t]);
-                    sa[t] = fma(c, c, sa[t]);
-                    sb[t] = fma(m, m, sb[t]);
+                    cv[t] = p.cur.v[(jin * p.nt + tb + t) * p.n + i];
+                    mv[t] = p.msg.v[(j * p.nt + tb + t) * p.n + i];
+                    sa[t] = fma(cv[t], cv[t], sa[t]);
+                    sb[t] = fma(mv[t], mv[t], sb[t]);
+                }
+            }
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                if (k < rcnt) {
+                    uint wo = (j * p.rank + r0 + k) * 2u * p.n;
+                    float wd0 = unpackHalf2x16(uint(p.down.v[wo + i])).x;
+                    float wd1 = unpackHalf2x16(uint(p.down.v[wo + p.n + i])).x;
+                    [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                        if (t < cnt) {
+                            a[k][t] = fma(wd0, cv[t], a[k][t]);
+                            b[k][t] = fma(wd1, mv[t], b[k][t]);
+                        }
+                    }
                 }
             }
         }
@@ -57,23 +82,38 @@ void main() {
     uint w = WARP, lane = LANE;
     [[unroll]] for (uint t = 0u; t < 4u; t++) {
         if (t < cnt) {
-            float wa = warp_sum(a[t]), wb = warp_sum(b[t]), wsa = warp_sum(sa[t]), wsb = warp_sum(sb[t]);
+            float wsa = W64 ? warp_sum(sa[t]) : subgroupAdd(sa[t]);
+            float wsb = W64 ? warp_sum(sb[t]) : subgroupAdd(sb[t]);
             if (lane == 0u) {
-                uint o = w * 16u + t * 4u;
-                s_red[o] = wa; s_red[o + 1u] = wb; s_red[o + 2u] = wsa; s_red[o + 3u] = wsb;
+                s_rms[w * 8u + t * 2u] = wsa;
+                s_rms[w * 8u + t * 2u + 1u] = wsb;
+            }
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                if (k < rcnt) {
+                    float wa = W64 ? warp_sum(a[k][t]) : subgroupAdd(a[k][t]);
+                    float wb = W64 ? warp_sum(b[k][t]) : subgroupAdd(b[k][t]);
+                    if (lane == 0u) {
+                        uint o = w * 32u + k * 8u + t * 2u;
+                        s_ab[o] = wa;
+                        s_ab[o + 1u] = wb;
+                    }
+                }
             }
         }
     }
     barrier();
-    if (tid == 0u) {
-        float inv_n = fdiv(1.0, float(p.n));
-        for (uint t = 0u; t < cnt; t++) {
+    if (tid < 16u) {
+        uint k = tid >> 2u, t = tid & 3u;
+        if (k < rcnt && t < cnt) {
+            float inv_n = fdiv(1.0, float(p.n));
             float at = 0.0, bt = 0.0, sat = 0.0, sbt = 0.0;
-            [[unroll]] for (uint k = 0u; k < 8u; k++) {
-                uint o = k * 16u + t * 4u;
-                at += s_red[o]; bt += s_red[o + 1u]; sat += s_red[o + 2u]; sbt += s_red[o + 3u];
+            [[unroll]] for (uint m = 0u; m < 8u; m++) {
+                uint oa = m * 32u + k * 8u + t * 2u;
+                uint or_ = m * 8u + t * 2u;
+                at += s_ab[oa]; bt += s_ab[oa + 1u];
+                sat += s_rms[or_]; sbt += s_rms[or_ + 1u];
             }
-            p.gate.v[((tb + t) * count + j) * p.rank + r] =
+            p.gate.v[((tb + t) * count + j) * p.rank + r0 + k] =
                 fdiv(at, sqrt_(sat * inv_n + 1e-6)) + fdiv(bt, sqrt_(sbt * inv_n + 1e-6));
         }
     }

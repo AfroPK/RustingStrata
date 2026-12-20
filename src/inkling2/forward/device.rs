@@ -123,22 +123,58 @@ impl PrefillLayout {
         let (qd, kw, nr, nc, nf, k) = (nh * hd, nkv * hd, c.n_rel, c.n_conv, c.n_ff_exp, c.n_used);
         let xq_row = (n + n.div_ceil(32) * 4).div_ceil(16) * 4;
         let xq_nf_row = (nf + nf.div_ceil(32) * 4).div_ceil(16) * 4;
+        let f = |a: &mut u64, floats: usize| { let at = *a; *a += 4 * floats.next_multiple_of(4) as u64; at };
         let mut a = base;
-        let mut f = |floats: usize| { let at = a; a += 4 * floats.next_multiple_of(4) as u64; at };
+        // Persistent across both Attention and FFN phases of a layer (and across layers).
+        let cur = f(&mut a, cmax * n);
+        let x = f(&mut a, cmax * n);
+        let blocks = f(&mut a, 4 * cmax * n);
+        let bank = f(&mut a, 4 * cmax * n);
+        let outb = f(&mut a, cmax * n);
+        let prelude = f(&mut a, cmax * n);
+        let msg = f(&mut a, 4 * cmax * n);
+        let gate = f(&mut a, cmax * 4 * rank);
+        // Attention-only and FFN-only scratch have strictly disjoint lifetimes inside every layer, so alias them
+        // starting at `phase_base` (~75 MiB saved at cmax = 512 on Inkling 2 Mini).
+        let phase_base = a;
+        let ins = f(&mut a, 3 * cmax * n);
+        let ins2 = f(&mut a, 3 * cmax * n);
+        let nrm = f(&mut a, 3 * cmax * n);
+        let nrm_xq = f(&mut a, 3 * cmax * xq_row);
+        let q = f(&mut a, cmax * qd);
+        let r = f(&mut a, cmax * nh * nr);
+        let sink = f(&mut a, cmax * nh);
+        let og = f(&mut a, cmax * qd);
+        let k_buf = f(&mut a, cmax * kw);
+        let k2 = f(&mut a, cmax * kw);
+        let v = f(&mut a, cmax * kw);
+        let v2 = f(&mut a, cmax * kw);
+        let kp = f(&mut a, cmax * nkv * nc);
+        let vp = f(&mut a, cmax * nkv * nc);
+        let att = f(&mut a, cmax * qd);
+        let proj = f(&mut a, cmax * n);
+        let attn_end = a;
+
+        a = phase_base;
+        let xh = f(&mut a, cmax * xq_row);
+        let h = f(&mut a, cmax * n);
+        let h2 = f(&mut a, cmax * n);
+        let hn = f(&mut a, cmax * n);
+        let acc2 = f(&mut a, cmax * n);
+        let rlogits = f(&mut a, cmax * c.n_expert);
+        let ids = f(&mut a, cmax * k);
+        let wts = f(&mut a, cmax * k);
+        let gsc = f(&mut a, cmax * k);
+        let y = f(&mut a, cmax * k * 2 * nf);
+        let d = f(&mut a, cmax * k * n);
+        let xq = f(&mut a, cmax.min(16) * k * xq_nf_row);
+        let end = attn_end.max(a) - base;
         Self {
-            cur: f(cmax * n), x: f(cmax * n), blocks: f(4 * cmax * n), bank: f(4 * cmax * n),
-            outb: f(cmax * n), prelude: f(cmax * n), msg: f(4 * cmax * n),
-            ins: f(3 * cmax * n), ins2: f(3 * cmax * n), gate: f(cmax * 4 * rank),
-            nrm: f(3 * cmax * n), nrm_xq: f(3 * cmax * xq_row), xh: f(cmax * xq_row),
-            q: f(cmax * qd), r: f(cmax * nh * nr), sink: f(cmax * nh), og: f(cmax * qd),
-            k: f(cmax * kw), k2: f(cmax * kw), v: f(cmax * kw), v2: f(cmax * kw),
-            kp: f(cmax * nkv * nc), vp: f(cmax * nkv * nc),
-            att: f(cmax * qd), proj: f(cmax * n), h: f(cmax * n), h2: f(cmax * n),
-            hn: f(cmax * n), acc2: f(cmax * n),
-            rlogits: f(cmax * c.n_expert), ids: f(cmax * k), wts: f(cmax * k), gsc: f(cmax * k),
-            y: f(cmax * k * 2 * nf), d: f(cmax * k * n),
-            xq: f(cmax.min(16) * k * xq_nf_row),
-            end: a - base,
+            cur, x, blocks, bank, outb, prelude, msg,
+            ins, ins2, gate, nrm, nrm_xq, xh,
+            q, r, sink, og, k: k_buf, k2, v, v2, kp, vp,
+            att, proj, h, h2, hn, acc2,
+            rlogits, ids, wts, gsc, y, d, xq, end,
         }
     }
 }
@@ -464,10 +500,11 @@ impl Device {
             // keeps upstream's slabs on both cards.
             let one_gpu = dev::get().unwrap().lock().unwrap().parts.len() == 1;
             if one_gpu {
-                // On <= 14 GiB single cards, default prefill scratch to 256 tokens so all 24/24 expert slabs + DSpark
-                // + 16k Q4 KV stay 100% resident in VRAM with zero spill.
+                // On <= 14 GiB single cards, aliased Attention/FFN prefill scratch fits 512 tokens while keeping
+                // all 24/24 expert slabs + DSpark + 128K Q4 KV 100% VRAM-resident with zero host spill, doubling MoE
+                // tile density (16 -> 32 tokens/expert) and halving router readback syncs.
                 let total_vram = dev::get().unwrap().lock().unwrap().parts[0].be.mem_info().map_or(usize::MAX, |(_, t)| t);
-                AUTO_PF_TOKENS.store(if total_vram <= (14usize << 30) { 256 } else { 2048 }, std::sync::atomic::Ordering::Relaxed);
+                AUTO_PF_TOKENS.store(if total_vram <= (14usize << 30) { 768 } else { 2048 }, std::sync::atomic::Ordering::Relaxed);
             } else {
                 AUTO_PF_TOKENS.store(512, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1989,35 +2026,48 @@ impl Device {
             let be = &*d.parts[0].be;
             let w = |x: &Mat| d.tensor(x.gpu.unwrap());
             let small = Self::small(be, nt, verify_mode);
-            let (mut ins, mut n_in) = (*cur_a, 1);
-            if let Some(q) = &l.res_query {
-                (ins, n_in) = (p.ins, q.len() / (4 * n));
-                be.ink_mix_n(p.blocks, *nb, *cur_a, q.addr(), n_in, ins, n, nt)?;
-            }
-            if msgs {
-                be.ink_ctrl_n(lp.down.addr(), lp.gain.addr(), lp.forget.addr(), ins, n_in, p.msg, p.gate, p.ins2, n, rank, 3, nt)?;
-                (ins, n_in) = (p.ins2, 3);
-            }
             let n_w = l.norms.len() / (4 * n);
-            let n_n = n_in.max(n_w);
             let xq_stride = ((n + n.div_ceil(32) * 4).div_ceil(16) * 4) * nt;
-            let norm_xq = |j: usize| p.nrm_xq + f(j.min(n_n - 1) * xq_stride);
-            for j in 0..n_n {
-                let xj = ins + f(j.min(n_in - 1) * nt * n);
-                let wj = l.norms.addr() + f(j.min(n_w - 1) * n);
-                let oj = p.nrm + f(j * nt * n);
-                if small {
-                    be.rms_norm_q(xj, n, wj, oj, n, n, nt, c.eps, norm_xq(j), 0)?;
-                } else {
-                    be.rms_norm(xj, n, wj, oj, n, n, nt, c.eps)?;
+            let (mut ins, mut n_in) = (*cur_a, 1);
+            let n_n;
+            if !msgs && !small && let Some(q) = &l.res_query {
+                let q_in = q.len() / (4 * n);
+                n_n = q_in.max(n_w);
+                be.ink_mix_norm_q(p.blocks, *nb, *cur_a, q.addr(), l.norms.addr(), p.nrm, 0, n, nt, q_in, n_w, n_n, 0, c.eps)?;
+            } else {
+                if let Some(q) = &l.res_query {
+                    (ins, n_in) = (p.ins, q.len() / (4 * n));
+                    be.ink_mix_n(p.blocks, *nb, *cur_a, q.addr(), n_in, ins, n, nt)?;
                 }
+                if msgs {
+                    be.ink_ctrl_n(lp.down.addr(), lp.gain.addr(), lp.forget.addr(), ins, n_in, p.msg, p.gate, p.ins2, n, rank, 3, nt)?;
+                    (ins, n_in) = (p.ins2, 3);
+                }
+                n_n = n_in.max(n_w);
+                let norm_xq = |j: usize| p.nrm_xq + f(j.min(n_n - 1) * xq_stride);
+                be.batch(&mut || {
+                    for j in 0..n_n {
+                        let xj = ins + f(j.min(n_in - 1) * nt * n);
+                        let wj = l.norms.addr() + f(j.min(n_w - 1) * n);
+                        let oj = p.nrm + f(j * nt * n);
+                        if small {
+                            be.rms_norm_q(xj, n, wj, oj, n, n, nt, c.eps, norm_xq(j), 0)?;
+                        } else {
+                            be.rms_norm(xj, n, wj, oj, n, n, nt, c.eps)?;
+                        }
+                    }
+                    Ok(())
+                })?;
             }
+            let norm_xq = |j: usize| p.nrm_xq + f(j.min(n_n - 1) * xq_stride);
             let inp = |j: usize| p.nrm + f(j.min(n_n - 1) * nt * n);
             let sx = crate::backend::SAME_X;
             Self::proj_n(be, w(&ml.wq), small, nt, inp(0), norm_xq(0), p.q, 0)?;
-            Self::proj_n(be, w(&ml.gate), small, nt, inp(0), norm_xq(0), p.og, sx)?;
-            Self::proj_n(be, w(&ml.rel), small, nt, inp(0), norm_xq(0), p.r, sx)?;
-            Self::proj_n(be, w(&ml.sink), small, nt, inp(0), norm_xq(0), p.sink, sx)?;
+            be.batch(&mut || {
+                Self::proj_n(be, w(&ml.gate), small, nt, inp(0), norm_xq(0), p.og, sx)?;
+                Self::proj_n(be, w(&ml.rel), small, nt, inp(0), norm_xq(0), p.r, sx)?;
+                Self::proj_n(be, w(&ml.sink), small, nt, inp(0), norm_xq(0), p.sink, sx)
+            })?;
             let k_sx = if n_n == 1 { sx } else { 0 };
             Self::proj_n(be, w(&ml.wk), small, nt, inp(1), norm_xq(1), p.k, k_sx)?;
             if let Some([kp, _]) = &ml.conv_proj {
@@ -2028,16 +2078,18 @@ impl Device {
                 Self::proj_n(be, w(vp), small, nt, inp(2), norm_xq(2), p.vp, sx)?;
             }
             if verify_mode {
-                be.dtod(&pf.buf, (p.k - buf_o) as usize, &pf.conv_log, log_base, 4 * nt * kw)?;
-                be.dtod(&pf.buf, (p.v - buf_o) as usize, &pf.conv_log, log_base + 4 * VERIFY_MAX * kw, 4 * nt * kw)?;
+                be.batch(&mut || {
+                    be.dtod(&pf.buf, (p.k - buf_o) as usize, &pf.conv_log, log_base, 4 * nt * kw)?;
+                    be.dtod(&pf.buf, (p.v - buf_o) as usize, &pf.conv_log, log_base + 4 * VERIFY_MAX * kw, 4 * nt * kw)
+                })?;
             }
             let taps = if ml.conv_proj.is_some() { [p.kp, p.vp] } else { [0, 0] };
-            be.ink_conv_batch(p.k, l.convs[0].addr(), taps[0], hist(0), p.k2, kw, nc, hd, nt)?;
-            be.ink_conv_batch(p.v, l.convs[1].addr(), taps[1], hist(1), p.v2, kw, nc, hd, nt)?;
+            be.batch(&mut || {
+                be.ink_conv_batch(p.k, l.convs[0].addr(), taps[0], hist(0), p.k2, kw, nc, hd, nt)?;
+                be.ink_conv_batch(p.v, l.convs[1].addr(), taps[1], hist(1), p.v2, kw, nc, hd, nt)
+            })?;
             let log_alpha = if ml.swa { 0.0 } else { c.log_alpha };
             let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
-            be.ink_clip_n(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
-            be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
             if verify_mode {
                 let (bk, bv) = (il * VERIFY_MAX * rk, il * VERIFY_MAX * rv);
                 let (kd, vd, at0, kvr) = if ml.swa {
@@ -2046,6 +2098,8 @@ impl Device {
                     (ds.k.addr(), ds.v.addr(), pos0, ds.cap)
                 };
                 be.batch(&mut || {
+                    be.ink_clip_n(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
+                    be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
                     be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, kd, at0, kvr, 0, 0.0, 1.0)?;
                     be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, vd, at0, kvr, 0, 0.0, 1.0)
                 })?;
@@ -2064,8 +2118,12 @@ impl Device {
                 } else {
                     (ds.k.addr(), ds.v.addr(), pos0, ds.cap)
                 };
-                be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, kd, at0, kvr, 0, 0.0, 1.0)?;
-                be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, vd, at0, kvr, 0, 0.0, 1.0)?;
+                be.batch(&mut || {
+                    be.ink_clip_n(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
+                    be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
+                    be.ink_clip_n(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, kd, at0, kvr, 0, 0.0, 1.0)?;
+                    be.ink_clip_n_v(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, vd, at0, kvr, 0, 0.0, 1.0)
+                })?;
                 let (kc_new, vc_new, ring, win) = if ml.swa {
                     (kd, vd, c.n_swa, c.n_swa)
                 } else {
@@ -2078,12 +2136,15 @@ impl Device {
                     let src0 = nt - keep;
                     let dst0 = (pos0 + src0) % c.n_swa;
                     let first = keep.min(c.n_swa - dst0);
-                    be.dtod(&pf.kc_tmp, src0 * rk, &ds.k, dst0 * rk, first * rk)?;
-                    be.dtod(&pf.vc_tmp, src0 * rv, &ds.v, dst0 * rv, first * rv)?;
-                    if first < keep {
-                        be.dtod(&pf.kc_tmp, (src0 + first) * rk, &ds.k, 0, (keep - first) * rk)?;
-                        be.dtod(&pf.vc_tmp, (src0 + first) * rv, &ds.v, 0, (keep - first) * rv)?;
-                    }
+                    be.batch(&mut || {
+                        be.dtod(&pf.kc_tmp, src0 * rk, &ds.k, dst0 * rk, first * rk)?;
+                        be.dtod(&pf.vc_tmp, src0 * rv, &ds.v, dst0 * rv, first * rv)?;
+                        if first < keep {
+                            be.dtod(&pf.kc_tmp, (src0 + first) * rk, &ds.k, 0, (keep - first) * rk)?;
+                            be.dtod(&pf.vc_tmp, (src0 + first) * rv, &ds.v, 0, (keep - first) * rv)?;
+                        }
+                        Ok(())
+                    })?;
                 }
             }
             Self::proj_n(be, w(&ml.wo), small, nt, p.att, 0, p.proj, 0)?;
@@ -2097,19 +2158,20 @@ impl Device {
             } else {
                 be.add(*x_a, *cur_a, nt * n)?;
             }
-            be.ink_mix_n(p.blocks, *nb, *x_a, l.ffn_query.addr(), 1, p.h, n, nt)?;
-            let mut h = p.h;
-            if msgs {
-                let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
-                be.ink_ctrl_n(at(&lp.down, 2 * n), at(&lp.gain, n), at(&lp.forget, n), h, 1, p.msg + f(3 * nt * n), p.gate, p.h2, n, rank, 1, nt)?;
-                h = p.h2;
-            }
             if let Some(fe) = &l.full_exps {
                 let use_gemm = (!small || fe.part != 0) && fe.gu_cols % 64 == 0 && fe.dn_cols % 64 == 0;
-                if use_gemm || fe.gu_ty.float_x() {
-                    be.rms_norm(h, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
+                if !msgs {
+                    let ffn_xq = if use_gemm || fe.gu_ty.float_x() { 0 } else { p.xh };
+                    be.ink_mix_norm_q(p.blocks, *nb, *x_a, l.ffn_query.addr(), l.ffn_norm.addr(), p.hn, ffn_xq, n, nt, 1, 1, 1, 0, c.eps)?;
                 } else {
-                    be.rms_norm_q(h, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps, p.xh, 0)?;
+                    be.ink_mix_n(p.blocks, *nb, *x_a, l.ffn_query.addr(), 1, p.h, n, nt)?;
+                    let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
+                    be.ink_ctrl_n(at(&lp.down, 2 * n), at(&lp.gain, n), at(&lp.forget, n), p.h, 1, p.msg + f(3 * nt * n), p.gate, p.h2, n, rank, 1, nt)?;
+                    if use_gemm || fe.gu_ty.float_x() {
+                        be.rms_norm(p.h2, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
+                    } else {
+                        be.rms_norm_q(p.h2, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps, p.xh, 0)?;
+                    }
                 }
                 m.lap(0, t_prep);
                 let t_gpu = std::time::Instant::now();
@@ -2140,6 +2202,13 @@ impl Device {
                 m.lap(5, t_gpu);
                 true
             } else if self.pool.as_ref().is_some_and(|q| q.has_room(ip)) {
+                be.ink_mix_n(p.blocks, *nb, *x_a, l.ffn_query.addr(), 1, p.h, n, nt)?;
+                let mut h = p.h;
+                if msgs {
+                    let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
+                    be.ink_ctrl_n(at(&lp.down, 2 * n), at(&lp.gain, n), at(&lp.forget, n), h, 1, p.msg + f(3 * nt * n), p.gate, p.h2, n, rank, 1, nt)?;
+                    h = p.h2;
+                }
                 m.lap(0, t_prep);
                 let t_gpu = std::time::Instant::now();
                 let on = self.prefill_ffn_pool(be, m, ip, nt, small, h)?;
@@ -2153,7 +2222,14 @@ impl Device {
                 }
                 on
             } else {
-                be.rms_norm(h, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
+                if !msgs {
+                    be.ink_mix_norm_q(p.blocks, *nb, *x_a, l.ffn_query.addr(), l.ffn_norm.addr(), p.hn, 0, n, nt, 1, 1, 1, 0, c.eps)?;
+                } else {
+                    be.ink_mix_n(p.blocks, *nb, *x_a, l.ffn_query.addr(), 1, p.h, n, nt)?;
+                    let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
+                    be.ink_ctrl_n(at(&lp.down, 2 * n), at(&lp.gain, n), at(&lp.forget, n), p.h, 1, p.msg + f(3 * nt * n), p.gate, p.h2, n, rank, 1, nt)?;
+                    be.rms_norm(p.h2, n, l.ffn_norm.addr(), p.hn, n, n, nt, c.eps)?;
+                }
                 m.lap(0, t_prep);
                 false
             }

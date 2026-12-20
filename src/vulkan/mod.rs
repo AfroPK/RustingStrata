@@ -2014,7 +2014,7 @@ impl Backend for Vk {
     }
     fn ink_ctrl_n(&self, down: u64, gain: u64, forget: u64, cur: u64, nins: usize, msg: u64, gate: u64, out: u64, n: usize, rank: usize, count: usize, nt: usize) -> anyhow::Result<()> {
         let tb = nt.div_ceil(4);
-        self.run("ink_ctrl_gate", &[], [rank, count, tb], &[&down, &cur, &msg, &gate, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])?;
+        self.run("ink_ctrl_gate", &[], [rank.div_ceil(4), count, tb], &[&down, &cur, &msg, &gate, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])?;
         self.run("ink_ctrl_out", &[], [n.div_ceil(64), count, tb], &[&gain, &forget, &gate, &cur, &msg, &out, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])
     }
     fn ink_conv(&self, cur: u64, w: u64, taps: u64, hist: u64, out: u64, n: usize, n_conv: usize, per: usize) -> anyhow::Result<()> {

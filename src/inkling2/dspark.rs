@@ -637,7 +637,7 @@ impl DsparkDrafter {
             };
             let w2_rows = w2_gpu.rows;
             let xq_bytes = |rows: usize, cols: usize| (rows * (cols + cols / 8)).next_multiple_of(16);
-            const INJECT_CHUNK: usize = 16;
+            const INJECT_CHUNK: usize = 64;
             let xq_layer_stride = xq_bytes(INJECT_CHUNK, n);
             let k_chunk = bs.max(INJECT_CHUNK);
             Ok(DsparkGpu {
@@ -791,28 +791,40 @@ impl DsparkDrafter {
         self.ensure_gpu_cap(be, pos0 + keep + self.block_size, max_ctx)?;
         let g = self.gpu.as_ref().unwrap();
         let w = |m: &Mat| d.tensor(m.gpu.unwrap());
-        const INJECT_CHUNK: usize = 16;
+        const INJECT_CHUNK: usize = 64;
         for t0 in (0..keep).step_by(INJECT_CHUNK) {
             let bt = (keep - t0).min(INJECT_CHUNK);
             let p0 = pos0 + t0;
             be.put(&[p0 as i32, 0i32], &g.ctx_step, 0)?;
             let feats_chunk = feats_addr + (4 * t0 * n) as u64;
+            let use_gemm = bt >= 32;
             be.dspark_mix_norm(
                 feats_chunk, g.fuse_sm.addr(), g.mix_norms.addr(),
-                g.mix_out.addr(), g.mix_xq.addr(), g.ctx_cache.addr(),
+                g.mix_out.addr(), if use_gemm { 0 } else { g.mix_xq.addr() }, g.ctx_cache.addr(),
                 nt, bt, n, n_layer, p0, g.xq_layer_stride, eps,
             )?;
-            be.batch(&mut || {
+            if use_gemm {
                 for il in 0..n_layer {
                     let l = &self.layers[il];
                     let x_a = g.mix_out.addr() + (4 * il * bt * n) as u64;
-                    let xq_a = g.mix_xq.addr() + (il * g.xq_layer_stride) as u64;
                     let k_a = g.k_tmp.addr() + (4 * il * bt * kw) as u64;
                     let v_a = g.v_tmp.addr() + (4 * il * bt * kw) as u64;
-                    be.gemvq2(w(&l.attn_k_ctx), w(&l.attn_v_ctx), x_a, n, xq_a, k_a, v_a, bt)?;
+                    be.gemm_dense(w(&l.attn_k_ctx), bt, x_a, n, k_a, kw, 0)?;
+                    be.gemm_dense(w(&l.attn_v_ctx), bt, x_a, n, v_a, kw, crate::backend::SAME_X)?;
                 }
-                Ok(())
-            })?;
+            } else {
+                be.batch(&mut || {
+                    for il in 0..n_layer {
+                        let l = &self.layers[il];
+                        let x_a = g.mix_out.addr() + (4 * il * bt * n) as u64;
+                        let xq_a = g.mix_xq.addr() + (il * g.xq_layer_stride) as u64;
+                        let k_a = g.k_tmp.addr() + (4 * il * bt * kw) as u64;
+                        let v_a = g.v_tmp.addr() + (4 * il * bt * kw) as u64;
+                        be.gemvq2(w(&l.attn_k_ctx), w(&l.attn_v_ctx), x_a, n, xq_a, k_a, v_a, bt)?;
+                    }
+                    Ok(())
+                })?;
+            }
             be.batch(&mut || {
                 for il in 0..n_layer {
                     let gl = &g.layers[il];
