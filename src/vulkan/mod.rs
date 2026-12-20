@@ -2637,7 +2637,7 @@ impl Vk {
         let has_min = matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q2K | GgmlType::Q4K | GgmlType::Q5K);
         let xlds = if cols <= 2304
             && ((tot_rows >= 6144 && (nt <= 4 || (!has_min && nt <= 8 && self.0.smem_limit >= 24576)))
-                || (has_min && nt >= 2 && nt <= 4))
+                || (nt >= 2 && nt <= 4 && (has_min || (cols <= 2048 && tot_rows >= 2048))))
         {
             1u32
         } else {
