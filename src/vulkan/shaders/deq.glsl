@@ -386,6 +386,179 @@ void qw(U8 w, uint b, uint sub, out uint lo, out uint hi, out float d, out float
 // Shuffle within a logical 32-lane warp (works on both wave32 and wave64).
 uint shfl32(uint v, uint src) { return subgroupShuffle(v, W64 ? ((gl_SubgroupInvocationID & ~31u) | src) : src); }
 
+// Two adjacent sub-blocks (8 values each: `sub` even and `sub + 1`) of the super-block at byte b, as the GEMM weight
+// staging decodes them: they share the 16-value scale group, so `d` (and `m`, zero for the IQ types) is the same for
+// both. The shared headers, scale words and sign words are read and decoded once, and the pair's codes are read with
+// one wider load where the layout allows. qw2 == qw && qw for the same pair on every type (fallback: two qw calls).
+void qw2(U8 w, uint b, uint sub, out uint lo, out uint hi, out uint lo2, out uint hi2, out float d, out float m) {
+    uint ib = sub >> 2u, l = sub & 3u;
+    m = 0.0;
+    if (IQG) {
+        if (T == 18) {  // IQ3_XXS
+            uint qq01 = ld32(w, b + 2u + 8u * ib + 2u * l);
+            uint aux = ld32(w, b + 66u + 4u * ib);
+            d = ldh(w, b) * (0.5 + float(aux >> 28u)) * 0.5;
+            uint sg0 = ksign((aux >> (7u * l)) & 127u), sg1 = ksign((aux >> (7u * (l + 1u))) & 127u);
+            lo = apply_signs(IQ3XXS_GRID[qq01 & 255u], sg0 & 15u);
+            hi = apply_signs(IQ3XXS_GRID[(qq01 >> 8u) & 255u], sg0 >> 4u);
+            lo2 = apply_signs(IQ3XXS_GRID[(qq01 >> 16u) & 255u], sg1 & 15u);
+            hi2 = apply_signs(IQ3XXS_GRID[qq01 >> 24u], sg1 >> 4u);
+            return;
+        }
+        if (T == 21) {  // IQ3_S
+            uint qq01 = ld32(w, b + 2u + 8u * ib + 2u * l);
+            uint hb = u8_(w, b + 66u + ib);
+            uint sg01 = ld16(w, b + 74u + 4u * ib + l);
+            uint scb = u8_(w, b + 106u + ib / 2u);
+            d = ldh(w, b) * float(1 + 2 * ((scb >> (4u * (ib & 1u))) & 15u));
+            uint sg0 = sg01 & 255u, sg1 = sg01 >> 8u;
+            uint k0 = qq01 & 0xFFFFu, k1 = qq01 >> 16u;
+            lo = apply_signs(IQ3S_GRID[(k0 & 255u) | ((hb << (8u - 2u * l)) & 256u)], sg0 & 15u);
+            hi = apply_signs(IQ3S_GRID[(k0 >> 8u) | ((hb << (7u - 2u * l)) & 256u)], sg0 >> 4u);
+            lo2 = apply_signs(IQ3S_GRID[(k1 & 255u) | ((hb << (8u - 2u * (l + 1u))) & 256u)], sg1 & 15u);
+            hi2 = apply_signs(IQ3S_GRID[(k1 >> 8u) | ((hb << (7u - 2u * (l + 1u))) & 256u)], sg1 >> 4u);
+            return;
+        }
+        if (T == 22) {  // IQ2_S
+            uint idx01 = ld16(w, b + 2u + 4u * ib + l);
+            uint sg01 = ld16(w, b + 34u + 4u * ib + l);
+            uint hb = u8_(w, b + 66u + ib);
+            uint sc = u8_(w, b + 74u + ib);
+            d = ldh(w, b) * (0.5 + float(l < 2u ? (sc & 15u) : (sc >> 4u))) * 0.25;
+            uint64_t g0 = IQ2S_GRID[(idx01 & 255u) | ((hb << (8u - 2u * l)) & 0x300u)];
+            uint64_t g1 = IQ2S_GRID[(idx01 >> 8u) | ((hb << (8u - 2u * (l + 1u))) & 0x300u)];
+            lo = apply_signs(uint(g0), sg01 & 15u);
+            hi = apply_signs(uint(g0 >> 32u), (sg01 >> 4u) & 15u);
+            lo2 = apply_signs(uint(g1), (sg01 >> 8u) & 15u);
+            hi2 = apply_signs(uint(g1 >> 32u), (sg01 >> 12u) & 15u);
+            return;
+        }
+        if (T == 17) {  // IQ2_XS
+            uint k01 = ld32(w, b + 2u + 2u * sub);
+            uint sc = u8_(w, b + 66u + ib);
+            d = ldh(w, b) * (0.5 + float(l < 2u ? (sc & 15u) : (sc >> 4u))) * 0.25;
+            uint k0 = k01 & 0xFFFFu, k1 = k01 >> 16u;
+            uint64_t g0 = IQ2XS_GRID[k0 & 511u], g1 = IQ2XS_GRID[k1 & 511u];
+            uint sg0 = ksign(k0 >> 9u), sg1 = ksign(k1 >> 9u);
+            lo = apply_signs(uint(g0), sg0 & 15u);
+            hi = apply_signs(uint(g0 >> 32u), sg0 >> 4u);
+            lo2 = apply_signs(uint(g1), sg1 & 15u);
+            hi2 = apply_signs(uint(g1 >> 32u), sg1 >> 4u);
+            return;
+        }
+        if (T == 16) {  // IQ2_XXS
+            uint aux = ld32(w, b + 6u + 8u * ib);
+            uint qs01 = ld16(w, b + 2u + 8u * ib + l);
+            d = ldh(w, b) * (0.5 + float(aux >> 28u)) * 0.25;
+            uint sg0 = ksign((aux >> (7u * l)) & 127u), sg1 = ksign((aux >> (7u * (l + 1u))) & 127u);
+            uint64_t g0 = IQ2XXS_GRID[qs01 & 255u], g1 = IQ2XXS_GRID[qs01 >> 8u];
+            lo = apply_signs(uint(g0), sg0 & 15u);
+            hi = apply_signs(uint(g0 >> 32u), sg0 >> 4u);
+            lo2 = apply_signs(uint(g1), sg1 & 15u);
+            hi2 = apply_signs(uint(g1 >> 32u), sg1 >> 4u);
+            return;
+        }
+    }
+    if (T == 19 || T == 29) {  // IQ1_S / IQ1_M: shared block header, paired idx bytes
+        uint idx0, idx1; float dl; bool neg0, neg1;
+        if (T == 29) {
+            uint s0 = ld16(w, b + 48), s1 = ld16(w, b + 50), s2 = ld16(w, b + 52), s3 = ld16(w, b + 54);
+            float dd = h2f((s0 >> 12) | ((s1 >> 8) & 0xF0) | ((s2 >> 4) & 0xF00) | (s3 & 0xF000));
+            uint sc = ld16(w, b + 48 + 2 * (ib / 2)), qhb = u8_(w, b + 32 + 2 * ib + l / 2);
+            dl = dd * float(2 * ((sc >> (6 * (ib & 1) + 3 * (l >> 1))) & 7) + 1);
+            uint qh0 = qhb >> (4u * (l & 1u)), qh1 = qhb >> (4u * ((l + 1u) & 1u));
+            uint idx01 = ld16(w, b + 4u * ib + l);
+            idx0 = (idx01 & 255u) | ((qh0 & 7u) << 8u); neg0 = (qh0 & 8u) != 0;
+            idx1 = (idx01 >> 8u) | ((qh1 & 7u) << 8u); neg1 = (qh1 & 8u) != 0;
+        } else {
+            uint qh = ld16(w, b + 34 + 2 * ib);
+            dl = ldh(w, b) * float(2 * ((qh >> 12) & 7) + 1);
+            uint idx01 = ld16(w, b + 2u + 4u * ib + l);
+            idx0 = (idx01 & 255u) | (((qh >> (3u * l)) & 7u) << 8u); neg0 = (qh & 0x8000u) != 0;
+            idx1 = (idx01 >> 8u) | (((qh >> (3u * (l + 1u))) & 7u) << 8u); neg1 = neg0;
+        }
+        d = dl * 0.125;
+        {
+            uint off = neg0 ? 0x09090909u : 0x07070707u;
+            uint64_t g = iq1s_grid[idx0];
+            uint q0 = ((uint(g) & 0x03030303u) + 0x01010101u) & 0x03030303u;
+            uint q1 = ((uint(g >> 32u) & 0x03030303u) + 0x01010101u) & 0x03030303u;
+            lo = vsub4(q0 << 3u, off); hi = vsub4(q1 << 3u, off);
+        }
+        {
+            uint off = neg1 ? 0x09090909u : 0x07070707u;
+            uint64_t g = iq1s_grid[idx1];
+            uint q0 = ((uint(g) & 0x03030303u) + 0x01010101u) & 0x03030303u;
+            uint q1 = ((uint(g >> 32u) & 0x03030303u) + 0x01010101u) & 0x03030303u;
+            lo2 = vsub4(q0 << 3u, off); hi2 = vsub4(q1 << 3u, off);
+        }
+        return;
+    }
+    if (T == 12 || T == 13) {  // Q4_K / Q5_K: shared d/dmin and scale bytes, paired codes
+        uint e = sub * 8u, j = e >> 6u, h = (e >> 5u) & 1u, r = e & 31u, s, mi, bit = 2u * j + h, dm;
+        U32 u = U32(uint64_t(w) + b);
+        uint sh = 8 * (bit & 3u), sa = (u.v[1] >> sh) & 255u, sc = (u.v[2] >> sh) & 255u, se = (u.v[3] >> sh) & 255u;
+        dm = u.v[0];
+        if (bit < 4u) { s = sa & 63u; mi = sc & 63u; }
+        else { s = (se & 15u) | (sa >> 6u) << 4u; mi = (se >> 4u) | (sc >> 6u) << 4u; }
+        d = h2f(dm & 0xFFFFu) * float(s); m = h2f(dm >> 16u) * float(mi);
+        uint o = b + (T == 12 ? 16u : 48u) + 32u * j + r;
+        uvec2 v0 = ld8(w, o), v1 = ld8(w, o + 8u);
+        lo = (v0.x >> (4u * h)) & 0x0F0F0F0Fu; hi = (v0.y >> (4u * h)) & 0x0F0F0F0Fu;
+        lo2 = (v1.x >> (4u * h)) & 0x0F0F0F0Fu; hi2 = (v1.y >> (4u * h)) & 0x0F0F0F0Fu;
+        if (T == 13) {
+            uvec2 q0 = ld8(w, b + 16u + r), q1 = ld8(w, b + 16u + r + 8u);
+            lo |= ((q0.x >> bit) & 0x01010101u) << 4u; hi |= ((q0.y >> bit) & 0x01010101u) << 4u;
+            lo2 |= ((q1.x >> bit) & 0x01010101u) << 4u; hi2 |= ((q1.y >> bit) & 0x01010101u) << 4u;
+        }
+        return;
+    }
+    if (T == 11) {  // Q3_K: shared scale bytes, paired codes
+        uint e = sub * 8u, n = e >> 7u, r = e & 127u, j = r >> 5u, i0 = r & 31u, is = n * 8u + j * 2u + (i0 >> 4u), sc = b + 96u;
+        uint low = (u8_(w, sc + (is & 7u)) >> ((is & 8u) >> 1u)) & 15u;
+        uint hs = (u8_(w, sc + 8u + (is & 3u)) >> (2u * (is >> 2u))) & 3u, hb = 4u * n + j;
+        d = ldh(w, b + 108u) * float(int(low | hs << 4u) - 32);
+        uvec2 h0 = ld8(w, b + i0), v0 = ld8(w, b + 32u + 32u * n + i0);
+        uvec2 h1 = ld8(w, b + i0 + 8u), v1 = ld8(w, b + 32u + 32u * n + i0 + 8u);
+        lo = vsub4(((v0.x >> (2u * j)) & 0x03030303u) | ((h0.x >> hb) & 0x01010101u) << 2u, 0x04040404u);
+        hi = vsub4(((v0.y >> (2u * j)) & 0x03030303u) | ((h0.y >> hb) & 0x01010101u) << 2u, 0x04040404u);
+        lo2 = vsub4(((v1.x >> (2u * j)) & 0x03030303u) | ((h1.x >> hb) & 0x01010101u) << 2u, 0x04040404u);
+        hi2 = vsub4(((v1.y >> (2u * j)) & 0x03030303u) | ((h1.y >> hb) & 0x01010101u) << 2u, 0x04040404u);
+        return;
+    }
+    if (T == 10) {  // Q2_K: shared scale bytes, paired codes
+        uint e = sub * 8u, n = e >> 7u, r = e & 127u, j = r >> 5u, r2 = r & 31u;
+        uint s = u8_(w, b + n * 8u + j * 2u + (r2 >> 4u));
+        d = ldh(w, b + 80u) * float(s & 15u); m = ldh(w, b + 82u) * float(s >> 4u);
+        uvec2 v0 = ld8(w, b + 16u + 32u * n + r2), v1 = ld8(w, b + 16u + 32u * n + r2 + 8u);
+        lo = (v0.x >> (2u * j)) & 0x03030303u; hi = (v0.y >> (2u * j)) & 0x03030303u;
+        lo2 = (v1.x >> (2u * j)) & 0x03030303u; hi2 = (v1.y >> (2u * j)) & 0x03030303u;
+        return;
+    }
+    if (T == 14) {  // Q6_K: shared scale byte, paired codes
+        uint e = sub * 8u, n = e >> 7u, r = e & 127u, qt = r >> 5u, k = r & 31u, ns = 4u * (qt >> 1u), hs = 2u * qt;
+        d = ldh(w, b + 208u) * float(sb(u8_(w, b + 192u + 8u * n + (k >> 4u) + 2u * qt)));
+        uvec2 l0 = ld8(w, b + 64u * n + (qt & 1u) * 32u + k), h0 = ld8(w, b + 128u + 32u * n + k);
+        uvec2 l1 = ld8(w, b + 64u * n + (qt & 1u) * 32u + k + 8u), h1 = ld8(w, b + 128u + 32u * n + k + 8u);
+        lo = vsub4(((l0.x >> ns) & 0x0F0F0F0Fu) | ((h0.x >> hs) & 0x03030303u) << 4u, 0x20202020u);
+        hi = vsub4(((l0.y >> ns) & 0x0F0F0F0Fu) | ((h0.y >> hs) & 0x03030303u) << 4u, 0x20202020u);
+        lo2 = vsub4(((l1.x >> ns) & 0x0F0F0F0Fu) | ((h1.x >> hs) & 0x03030303u) << 4u, 0x20202020u);
+        hi2 = vsub4(((l1.y >> ns) & 0x0F0F0F0Fu) | ((h1.y >> hs) & 0x03030303u) << 4u, 0x20202020u);
+        return;
+    }
+    if (T == 8) {  // Q8_0: shared scale, paired codes
+        uint p = b + 34u * (sub >> 2u);
+        d = ldh(w, p);
+        uint o = p + 2u + (sub & 3u) * 8u;
+        uvec2 v0 = ld8(w, o), v1 = ld8(w, o + 8u);
+        lo = v0.x; hi = v0.y; lo2 = v1.x; hi2 = v1.y;
+        return;
+    }
+    float d1, m1;
+    qw(w, b, sub, lo, hi, d, m);
+    qw(w, b, sub + 1u, lo2, hi2, d1, m1);
+}
+
 // Warp-cooperative super-block dequantization for GEMV (all 32 lanes of the logical warp pass the same w and b, with sub = LANE).
 // `full` is true for whole 256-element super-blocks; partial tail super-blocks keep the scalar per-lane path.
 void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out float d, out float m) {

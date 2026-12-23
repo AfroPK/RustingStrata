@@ -175,6 +175,9 @@ pub struct MuseModel<'a> {
     cache_base: Vec<usize>,
     pub toks: Vec<u32>,
     capture_layers: Vec<usize>,
+    /// The drafter's sliding window in tokens (0: it reads the whole context). Prefill chunks whose rows all sit
+    /// further back than this are neither captured nor committed.
+    capture_window: usize,
     pending_feats: Vec<Vec<f32>>,
     /// Vulkan/CUDA forward (STRATA_MUSE_GPU=0 keeps the host reference path).
     dev: Option<super::device::MuseDevice>,
@@ -256,6 +259,7 @@ impl<'a> MuseModel<'a> {
             cache_base: vec![0; n],
             toks: Vec::new(),
             capture_layers: Vec::new(),
+            capture_window: 0,
             pending_feats: Vec::new(),
             dev,
             cfg,
@@ -270,6 +274,9 @@ impl<'a> MuseModel<'a> {
         self.capture_layers = layers;
         self.pending_feats.clear();
     }
+
+    /// The drafter's sliding window (`MuseDFlash::capture_window`); 0 keeps the whole context captured.
+    pub fn set_capture_window(&mut self, window: usize) { self.capture_window = window; }
 
     pub fn take_pending_feats(&mut self) -> Vec<Vec<f32>> { std::mem::take(&mut self.pending_feats) }
 
@@ -623,6 +630,12 @@ impl<'a> MuseModel<'a> {
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
         if self.dev.is_some() { chunk = chunk.min(super::device::PREFILL_CHUNK); }
         let dbg = std::env::var_os("STRATA_MUSE_DEBUG").is_some();
+        // A windowed drafter only reads the last `capture_window` prompt positions: rows further back are skipped
+        // (their positions still advance the drafter's absolute counter, as `cap_skip` does for dropped rows).
+        if let Some(d) = self.dev.as_mut() {
+            let drop_before = if self.capture_window > 0 { (seq.len() + 1).saturating_sub(self.capture_window) } else { 0 };
+            d.set_capture_drop_before(drop_before);
+        }
         for c in head.chunks(chunk) {
             let t0 = std::time::Instant::now();
             self.forward_seq(c, Want::None);
@@ -633,6 +646,7 @@ impl<'a> MuseModel<'a> {
             if dbg && !self.capture_layers.is_empty() { eprintln!("muse dbg: prefill flush {:.1} ms", t1.elapsed().as_secs_f64()*1e3); }
         }
         let t0 = std::time::Instant::now();
+        if let Some(d) = self.dev.as_mut() { d.set_capture_drop_before(0); }
         let logits = self.forward_seq(std::slice::from_ref(last), Want::Last).into_iter().next().unwrap_or_default();
         if dbg { eprintln!("muse dbg: prefill last {:.1} ms", t0.elapsed().as_secs_f64()*1e3); }
         let t1 = std::time::Instant::now();
@@ -784,7 +798,7 @@ mod tests {
         let mut m = MuseModel {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
             k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
-            cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![], dev: None,
+            cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], capture_window: 0, pending_feats: vec![], dev: None,
         };
         let (accepted, _) = m.verify_greedy(0, &[1; 15], &[]);
         assert!(accepted.is_empty());

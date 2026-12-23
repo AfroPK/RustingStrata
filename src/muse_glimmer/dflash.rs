@@ -785,13 +785,22 @@ impl<'a> MuseDFlash<'a> {
             step_abs: b.zeros::<i32>(2 * vm)?,
             step_row: b.zeros::<i32>(2 * vm)?,
             step_att: b.zeros::<i32>(2 * vm)?,
-            graph: env_on("STRATA_DFLASH_GRAPH"),
+            // Vulkan graphs are on by default (STRATA_DFLASH_GRAPH=0 turns them off): the 5-layer draft block and
+            // the commit replay from one recorded command buffer, cutting the per-step submit overhead.
+            graph: std::env::var_os("STRATA_DFLASH_GRAPH").is_none_or(|v| !v.is_empty() && v != "0"),
             gemm_from,
         })
     }
 
     /// Whether the drafter runs on the device.
     pub fn is_gpu(&self) -> bool { self.gpu.is_some() }
+
+    /// Positions older than this many tokens before the current position are never read by the drafter: the
+    /// sliding window when every layer is windowed (the ring case), 0 otherwise. The target's prefill then skips
+    /// capturing and committing hidden rows outside it.
+    pub fn capture_window(&self) -> usize {
+        if self.swa_window > 0 && self.swa.iter().all(|&s| s) { self.swa_window } else { 0 }
+    }
 
     pub fn reset(&mut self) {
         for k in &mut self.k_cache { k.clear(); }

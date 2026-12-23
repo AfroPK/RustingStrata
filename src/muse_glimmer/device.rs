@@ -31,8 +31,10 @@ pub const VERIFY_MAX: usize = 16;
 const SWA_SLACK: usize = PREFILL_CHUNK + VERIFY_MAX + 16;
 /// Windowed layers drop rows in multiples of this, keeping every row's position mod 128 intact.
 const DROP_STEP: usize = 128;
-/// Global K/V rows allocated at the start; grows (doubling) as the context fills.
-const KV_START: usize = 8192;
+/// Global K/V rows allocated at the start; grows (doubling) as the context fills. 16384 covers the full 12.7K
+/// needle without a mid-prefill reallocation, which needs old and new rows alive at once and failed on the 12 GB
+/// card when the desktop had the process within ~30 MB of the WDDM budget.
+const KV_START: usize = 16384;
 /// Rows of the device-resident DFlash capture buffers (one per captured layer): a prefill chunk plus a verify block
 /// and the decode steps a paused drafter lets pile up before its next commit.
 pub const CAP_ROWS: usize = PREFILL_CHUNK + 2 * VERIFY_MAX;
@@ -119,6 +121,9 @@ pub struct MuseDevice {
     cap_rows: std::cell::Cell<usize>,
     /// Positions whose captured rows were dropped because nobody committed them before the buffer filled.
     cap_skip: std::cell::Cell<usize>,
+    /// Positions below this are outside a windowed drafter's context: their captured rows are skipped (only the
+    /// drafter's absolute position counter advances). 0 captures every position.
+    cap_drop_before: usize,
 }
 
 fn vec_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
@@ -267,6 +272,7 @@ impl MuseDevice {
             capt: Vec::new(),
             cap_rows: std::cell::Cell::new(0),
             cap_skip: std::cell::Cell::new(0),
+            cap_drop_before: 0,
         })
     }
 
@@ -275,7 +281,11 @@ impl MuseDevice {
         self.swa_base = 0;
         self.cap_rows.set(0);
         self.cap_skip.set(0);
+        self.cap_drop_before = 0;
     }
+
+    /// Skip capture (and the drafter's commit work) for positions below `pos`: a windowed drafter never reads them.
+    pub fn set_capture_drop_before(&mut self, pos: usize) { self.cap_drop_before = pos; }
 
     /// Roll the position back to `pos` (a verify block that accepted fewer tokens than it carried). The captured rows
     /// of the rejected tail go too.
@@ -467,9 +477,11 @@ impl MuseDevice {
         let xq = sc.xq.addr();
         let mut fbuf: Vec<Buf> = Vec::new();
         let mut res = 0u64;
-        // Device capture: rows go after the pending ones; a full buffer drops what nobody committed.
+        // Device capture: rows go after the pending ones; a full buffer drops what nobody committed. Rows entirely
+        // below `cap_drop_before` are outside a windowed drafter's context: skip them (pending rows still go first).
         let cap_gpu = self.cap_gpu && !capture.is_empty();
-        if cap_gpu {
+        let cap_keep = cap_gpu && (self.cap_rows.get() > 0 || self.pos + nt > self.cap_drop_before);
+        if cap_keep {
             while self.capt.len() < capture.len() { self.capt.push(self.g.zeros::<f32>(CAP_ROWS * n)?); }
             if self.cap_rows.get() + nt > CAP_ROWS {
                 self.cap_skip.set(self.cap_skip.get() + self.cap_rows.replace(0));
@@ -551,7 +563,7 @@ impl MuseDevice {
             }
             self.g.rms_norm(sc.fd.addr(), n, l.post_ffw_norm.addr(), sc.post.addr(), n, n, nt, self.post_eps)?;
 
-            if let Some(k) = capture.iter().position(|&c| c == il) {
+            if cap_keep && let Some(k) = capture.iter().position(|&c| c == il) {
                 self.g.add(sc.x.addr(), sc.post.addr(), nt * n)?;
                 res = 0;
                 if cap_gpu {
@@ -567,7 +579,9 @@ impl MuseDevice {
             }
         }
         self.pos += nt;
-        if cap_gpu { self.cap_rows.set(self.cap_rows.get() + nt); }
+        if cap_gpu {
+            if cap_keep { self.cap_rows.set(self.cap_rows.get() + nt); } else { self.cap_skip.set(self.cap_skip.get() + nt); }
+        }
 
         if !logit_rows.is_empty() {
             let nrows = logit_rows.len();

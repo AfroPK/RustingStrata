@@ -530,6 +530,52 @@ fn next_block(block: usize, accepted: usize, max: usize) -> (usize, usize) {
     }
 }
 
+// Measured step cost T_step(B) on the RX 6750 XT (ms), from STRATA_MUSE_DEBUG timings of the Muse-Glimmer 1.5
+// 30B + DFlash-2 Q4_K decode loop: commit + draft_block(B - 1) + verify(B). verify uses gemv_q_m8's TPL = 2 / 4 / 8
+// for nt <= 4 / 8 / 16, so the curve is a staircase: {3, 4} = 67 ms, {5..8} = 88..93 ms, {9..16} = 146..154 ms.
+// B = 2 is an outlier (verify 76 ms: nt = 2 falls back to gemv_q) and is never chosen; B = 1 is the plain
+// single-token step (no speculative draft).
+const DFLASH_STEP_MS: &[(usize, f32)] = &[(1, 34.0), (4, 66.8), (8, 93.1), (16, 154.4)];
+
+/// Expected tokens emitted by one speculative step of block size `b` when each drafted token is accepted
+/// independently with probability `p`: 1 + p + ... + p^(b - 1).
+fn expected_tokens(p: f64, b: usize) -> f64 {
+    if b <= 1 { 1.0 } else if p >= 1.0 { b as f64 } else { (1.0 - p.powi(b as i32)) / (1.0 - p) }
+}
+
+/// Block size that maximizes expected tokens per second, E[tokens(p, b)] / T_step(b), over the measured cost
+/// points, with hysteresis on the current choice so small sampling noise does not switch every step.
+///
+/// The geometric model understates multi-token blocks: real draft acceptance is bursty (runs of matching tokens are
+/// more frequent than p^k predicts), so the served prompts delivered ~2.1 tokens/step at B = 4 where the geometric
+/// model with the same p-hat predicts 1.86. A 1.10 burst factor on the speculative blocks keeps B = 4 chosen down
+/// to p-hat ~0.44 and only drops to the plain single-token step when acceptance is truly low.
+const BURST: f64 = 1.10;
+fn pick_block(p: f64, cur: usize, max: usize, step_ms: &[(usize, f32)]) -> usize {
+    let mut best = 1usize;
+    let mut best_r = 0.0f64;
+    for &(b, ms) in step_ms {
+        if b > 1 && b > max { continue; }
+        let mut r = expected_tokens(p, b) / (ms as f64 / 1000.0);
+        if b > 1 { r *= BURST; }
+        if b == cur { r *= 1.08; }
+        if r > best_r { best_r = r; best = b; }
+    }
+    best
+}
+
+/// Exponentially decayed MLE of the per-draft acceptance probability from censored geometric trials: a trial of k
+/// drafted tokens with `accepted` matching tokens contributes `accepted` successes, plus one failure when not all k
+/// matched (the first mismatching position). The likelihood of that trial is p^accepted (1 - p)^failed, so the
+/// block-size-independent MLE is A / (A + R) — full matches are censored trials and count as k successes only.
+fn update_accept_mle(ema_a: f64, ema_r: f64, accepted: usize, drafted: usize, decay: f64) -> (f64, f64) {
+    let failed = if accepted >= drafted { 0.0 } else { 1.0 };
+    (decay * ema_a + accepted as f64, decay * ema_r + failed)
+}
+
+/// Laplace-smoothed acceptance probability (prior 0.5) from the decayed MLE counts.
+fn accept_p(ema_a: f64, ema_r: f64) -> f64 { (ema_a + 1.0) / (ema_a + ema_r + 2.0) }
+
 fn decode_tokens(
     m: &mut forward::MuseModel,
     mut df: Option<&mut dflash::MuseDFlash>,
@@ -547,6 +593,13 @@ fn decode_tokens(
     let max_block = df.as_ref().map_or(2, |d| d.block_size.max(2));
     let start_block = std::env::var("STRATA_MUSE_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
     let mut block = fixed.or(start_block).unwrap_or(4).clamp(2, max_block);
+    // Adaptive block size (STRATA_MUSE_ADAPT=0 keeps the old doubling/halving heuristic): an EWMA of the tokens
+    // emitted per speculative step is inverted to the per-draft acceptance probability p, and the block size that
+    // maximizes E[tokens(p, b)] / T_step(b) over the measured cost curve is chosen. B = 1 means no drafting at all
+    // (the warm single-token step), used when acceptance is too low for speculation to pay off.
+    let adapt = std::env::var("STRATA_MUSE_ADAPT").ok().as_deref() != Some("0");
+    let (mut ema_a, mut ema_r) = (1.0f64, 1.0f64);  // decayed MLE counts, Laplace prior p = 0.5
+    let mut probe_in = 0usize;                       // tokens until the next probe out of B = 1
     let mut pause = 0;
     let has_drafter = df.is_some() && spec_on;
     if !has_drafter { m.drop_pending_feats(); }
@@ -568,10 +621,16 @@ fn decode_tokens(
         if !emit(&out, &mut shown) { break; }
         if out.len() >= n { break; }
         let rem = n - out.len();
-        if pause > 0 {
+        if block <= 1 && has_drafter && probe_in > 0 {
+            // No drafting (low acceptance): the single-token step at the bottom of the loop runs instead; probe back
+            // to B = 4 after a while in case the text has become predictable (code, JSON, structured output).
+            // Captured rows stay pending so the next commit keeps the drafter's absolute positions aligned.
+            probe_in -= 1;
+        } else if pause > 0 {
             // Keep the target features. The next draft commits them in a single batch.
             pause -= 1;
         } else if let Some(dflash) = df.as_deref_mut() && spec_on && rem >= 2 {
+            if block <= 1 { block = 4.min(max_block); }  // probe back out of B = 1 after a quiet spell
             let feats = m.take_pending_feats();
             let dbg = std::env::var_os("STRATA_MUSE_DEBUG").is_some();
             let t0 = std::time::Instant::now();
@@ -592,7 +651,24 @@ fn decode_tokens(
                 };
                 if dbg { eprintln!("muse dbg: commit_ctx {:.1} ms, draft_block({k_eff}->{}) {:.1} ms, verify({}) {:.1} ms, accepted {}", (t1-t0).as_secs_f64()*1e3, draft.len(), (t2-t1).as_secs_f64()*1e3, draft.len()+1, t2.elapsed().as_secs_f64()*1e3, accepted.len()); }
                 if fixed.is_none() && draft.len() == block - 1 {
-                    (block, pause) = next_block(block, accepted.len(), max_block);
+                    if adapt {
+                        let b_tried = block;
+                        let drafted = draft.len();
+                        let (a, r) = update_accept_mle(ema_a, ema_r, accepted.len(), drafted, 0.7);
+                        ema_a = a; ema_r = r;
+                        let full = accepted.len() >= drafted;
+                        // A full match steps up to the next measured block size right away (fast ramp on code/JSON);
+                        // otherwise the cost-model argmax picks the best block for the estimated acceptance.
+                        block = if full && b_tried < max_block {
+                            DFLASH_STEP_MS.iter().map(|&(b, _)| b).filter(|&b| b > b_tried && b <= max_block).min().unwrap_or(b_tried)
+                        } else {
+                            pick_block(accept_p(ema_a, ema_r), b_tried, max_block, DFLASH_STEP_MS)
+                        };
+                        if block <= 1 { probe_in = 12; }
+                        pause = 0;
+                    } else {
+                        (block, pause) = next_block(block, accepted.len(), max_block);
+                    }
                 }
                 drafts.0 += draft.len();
                 drafts.1 += accepted.len();
@@ -673,7 +749,7 @@ pub fn generate(
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.map(|p| dflash::MuseDFlash::open(p, m.device_backend())).transpose()?;
-    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
+    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); m.set_capture_window(d.capture_window()); }
     let max_ctx = m.cfg.n_ctx;
     let imgs = images.unwrap_or((&[], &[]));
     let text = raw_prompt_with_images(prompt, imgs.0.len());
@@ -701,7 +777,7 @@ pub fn chat(
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.map(|p| dflash::MuseDFlash::open(p, m.device_backend())).transpose()?;
-    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
+    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); m.set_capture_window(d.capture_window()); }
     let max_ctx = m.cfg.n_ctx;
     let effort = effort_for(Some(think), None);
     let stdin = std::io::stdin();
@@ -765,7 +841,7 @@ pub fn serve<'a>(
     gpu_defaults();
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.as_deref().map(|p| dflash::MuseDFlash::open(p, m.device_backend())).transpose()?;
-    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
+    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); m.set_capture_window(d.capture_window()); }
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); if let Some(d) = df.as_mut() { d.reset(); } })?;
     if let Some(d) = df.as_mut() { warm_spec(&mut m, d, tok); }
     let projector = mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
@@ -869,6 +945,47 @@ mod tests {
         assert_eq!(next_block(2, 1, 2), (2, 0));
         assert_eq!(next_block(4, 0, 16), (4, 2));
         assert_eq!(next_block(2, 0, 2), (2, 2));
+    }
+
+    #[test]
+    fn adaptive_block_follows_measured_cost_curve() {
+        let step = DFLASH_STEP_MS;
+        // Very high acceptance (p ~ 0.995, long repetitive/structured runs): B = 16; at p ~ 0.97 B = 8 and B = 16
+        // are within a few percent and the hysteresis keeps the current block.
+        assert_eq!(pick_block(0.995, 8, 16, step), 16);
+        assert_eq!(pick_block(0.995, 4, 16, step), 16);
+        assert!(matches!(pick_block(0.97, 8, 16, step), 8 | 16));
+        // Moderate-high acceptance (p ~ 0.85): B = 8.
+        assert_eq!(pick_block(0.85, 4, 16, step), 8);
+        // Moderate acceptance (p ~ 0.6): B = 4.
+        assert_eq!(pick_block(0.6, 8, 16, step), 4);
+        // Low acceptance (p ~ 0.3): no drafting at all (B = 1).
+        assert_eq!(pick_block(0.3, 4, 16, step), 1);
+        // p = 0.5 sits near the crossover between the warm single-token step and B = 4; with the burst factor it
+        // picks B = 4 rather than dropping to the single-token step, and it must never pick B = 8 / 16 there.
+        assert_eq!(pick_block(0.5, 4, 16, step), 4);
+        assert!(matches!(pick_block(0.5, 1, 16, step), 1 | 4));
+        // From the single-token step, p = 0.6 clearly moves back to B = 4.
+        assert_eq!(pick_block(0.6, 1, 16, step), 4);
+        // Very low acceptance (p = 0.2) still prefers the warm single-token step.
+        assert_eq!(pick_block(0.2, 4, 16, step), 1);
+    }
+
+    #[test]
+    fn accept_mle_handles_censored_full_matches() {
+        // Seven of seven drafted tokens accepted: pure successes, no failure event.
+        let (a, r) = update_accept_mle(0.0, 0.0, 7, 7, 0.7);
+        assert_eq!((a, r), (7.0, 0.0));
+        // Two accepted then a mismatch: two successes and one failure.
+        let (a, r) = update_accept_mle(0.0, 0.0, 2, 7, 0.7);
+        assert_eq!((a, r), (2.0, 1.0));
+        // A long run of full matches drives p toward 1; repeated early mismatches drive it below 0.35.
+        let (mut a, mut r) = (1.0, 1.0);
+        for _ in 0..6 { (a, r) = update_accept_mle(a, r, 15, 15, 0.7); }
+        assert!(accept_p(a, r) > 0.95, "p = {}", accept_p(a, r));
+        let (mut a, mut r) = (1.0, 1.0);
+        for _ in 0..6 { (a, r) = update_accept_mle(a, r, 0, 3, 0.7); }
+        assert!(accept_p(a, r) < 0.35, "p = {}", accept_p(a, r));
     }
 
     #[test]

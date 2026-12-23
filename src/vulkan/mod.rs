@@ -1451,7 +1451,8 @@ impl Vk {
         if self.0.coop_i8 == 0 && r2 {
             if tiles == 0 {
                 let xm = if nd <= 16 { 16u32 } else if nd <= 32 || grid[0] * nd.div_ceil(64) < 80 { 32u32 } else { 64u32 };
-                let r2_spec = [&spec[..], &[xm, 4 * xm, 0, 128]].concat();
+                let th = 4 * xm;
+                let r2_spec = [&spec[..], &[xm, th, 0, 128]].concat();
                 return self.run("gemmi_r2", &r2_spec, [grid[0], nd.div_ceil(xm as usize), 1], &args);
             }
             let in_batch = self.0.st().batch;

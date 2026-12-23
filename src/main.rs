@@ -4318,7 +4318,7 @@ fn bench_muse(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json
     let mut df = engine.draft_model.as_deref()
         .map(|p| rusting_strata::muse_glimmer::dflash::MuseDFlash::open(p, m.device_backend()))
         .transpose()?;
-    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
+    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); m.set_capture_window(d.capture_window()); }
     let mut results = Vec::with_capacity(pp.len());
     if let Some(&n) = pp.first() {
         m.reset();
