@@ -263,16 +263,29 @@ impl<'a> MuseModel<'a> {
     }
 
     pub fn set_capture_layers(&mut self, layers: Vec<usize>) {
+        // With the device forward the captured rows stay in VRAM for the drafter's GPU commit (unless the host
+        // drafter is forced with STRATA_DFLASH_HOST=1, which needs them on the host).
+        let on_gpu = !layers.is_empty() && !super::dflash::host_forced();
+        if let Some(d) = self.dev.as_mut() { d.set_capture_gpu(on_gpu); }
         self.capture_layers = layers;
         self.pending_feats.clear();
     }
 
     pub fn take_pending_feats(&mut self) -> Vec<Vec<f32>> { std::mem::take(&mut self.pending_feats) }
 
+    /// Forget the captured features nobody will commit (decode without a drafter), on the host and the device.
+    pub fn drop_pending_feats(&mut self) {
+        self.pending_feats.clear();
+        if let Some(d) = self.dev.as_ref() { d.drop_capture(); }
+    }
+
     /// Raw token embedding (DFlash's anchor token; the target's embedding norm is not applied here).
     pub fn embed_tok(&self, tok: u32, out: &mut [f32]) {
         self.tok_embd.row_into(tok as usize, out);
     }
+
+    /// The device forward, mutably (the drafter's commit takes the captured rows from it).
+    pub fn device_mut(&mut self) -> Option<&mut super::device::MuseDevice> { self.dev.as_mut() }
 
     /// Target lm_head rows without the logit scale / softcap (DFlash selector input).
     pub fn lm_head_rows(&self, xs: &[&[f32]]) -> Vec<f32> {
@@ -332,7 +345,7 @@ impl<'a> MuseModel<'a> {
             Ok(v) => v,
             Err(e) => { crate::say!("muse: device forward failed ({e:#}); stopping"); std::process::exit(1) }
         };
-        if !capture.is_empty() {
+        if !capture.is_empty() && !feats.is_empty() {
             for t in 0..nt {
                 let mut f = Vec::with_capacity(capture.len() * n);
                 for layer in &feats { f.extend_from_slice(&layer[t * n..(t + 1) * n]); }
@@ -342,6 +355,49 @@ impl<'a> MuseModel<'a> {
         let (scale, cap) = (cfg.logit_scale, cfg.softcap);
         for row in &mut logits { super::device::post_logits(row, scale, cap); }
         logits
+    }
+
+    fn forward_seq_dev_argmax(&mut self, seq: &[(u32, Option<&[f32]>)], want: Want) -> Vec<u32> {
+        let nt = seq.len();
+        if nt == 0 { return Vec::new(); }
+        let cfg = &self.cfg;
+        let n = cfg.n_embd;
+        let eps = cfg.eps;
+        for (id, _) in seq { self.toks.push(*id); }
+        let capture = self.capture_layers.clone();
+        let mut x = vec![0f32; nt * n];
+        {
+            let mut raw = vec![0f32; n];
+            let mut normed = vec![0f32; n];
+            for (t, (id, emb)) in seq.iter().enumerate() {
+                if let Some(e) = emb {
+                    assert_eq!(e.len(), n, "embedding width mismatch");
+                    rms_norm(e, eps, &mut normed);
+                } else {
+                    self.tok_embd.row_into(*id as usize, &mut raw);
+                    rms_norm(&raw, eps, &mut normed);
+                }
+                x[t * n..(t + 1) * n].copy_from_slice(&normed);
+            }
+        }
+        let rows: Vec<usize> = match want {
+            Want::None => Vec::new(),
+            Want::Last => vec![nt - 1],
+            Want::All => (0..nt).collect(),
+        };
+        let dev = self.dev.as_mut().expect("device forward");
+        let (ids, feats) = match dev.forward_argmax(&x, nt, &rows, &capture) {
+            Ok(v) => v,
+            Err(e) => { crate::say!("muse: device forward_argmax failed ({e:#}); stopping"); std::process::exit(1) }
+        };
+        if !capture.is_empty() && !feats.is_empty() {
+            for t in 0..nt {
+                let mut f = Vec::with_capacity(capture.len() * n);
+                for layer in &feats { f.extend_from_slice(&layer[t * n..(t + 1) * n]); }
+                self.pending_feats.push(f);
+            }
+        }
+        ids
     }
 
     fn attention(&self, il: usize, q: &[f32], p0: usize, nt: usize) -> Vec<f32> {
@@ -544,6 +600,16 @@ impl<'a> MuseModel<'a> {
 
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.step_opt(tok, true) }
 
+    /// Greedy single-token step: uses GPU `argmax_rows` (4-byte readback, zero CPU tanh) when on device.
+    pub fn step_greedy(&mut self, tok: u32) -> u32 {
+        if self.dev.is_some() {
+            self.forward_seq_dev_argmax(&[(tok, None)], Want::Last)[0]
+        } else {
+            let mut logits = self.step(tok);
+            crate::grammar::greedy(&mut None, &mut logits)
+        }
+    }
+
     pub fn step_embed(&mut self, tok: u32, emb: &[f32]) -> Vec<f32> {
         self.forward_seq(&[(tok, Some(emb))], Want::Last).into_iter().next().unwrap_or_default()
     }
@@ -619,6 +685,41 @@ impl<'a> MuseModel<'a> {
         if self.dev.is_none() { self.trim_cache(); }
         (accepted, logits.swap_remove(next_idx))
     }
+
+    /// Greedy verify using GPU `argmax_rows`: returns `(accepted_draft_tokens, next_predicted_token)` with zero
+    /// megabyte logit readbacks or CPU softcap work.
+    pub fn verify_greedy_ids(&mut self, anchor: u32, draft: &[u32], eos: &[u32]) -> (Vec<u32>, u32) {
+        if self.dev.is_none() {
+            let (acc, mut logits) = self.verify_greedy(anchor, draft, eos);
+            let next = crate::grammar::greedy(&mut None, &mut logits);
+            return (acc, next);
+        }
+        if draft.is_empty() { return (Vec::new(), self.step_greedy(anchor)); }
+        let p0 = self.toks.len();
+        let pf0 = self.pending_feats.len();
+        let mut seq: Vec<(u32, Option<&[f32]>)> = Vec::with_capacity(1 + draft.len());
+        seq.push((anchor, None));
+        for &d in draft { seq.push((d, None)); }
+        let preds = self.forward_seq_dev_argmax(&seq, Want::All);
+        let mut accepted = Vec::with_capacity(draft.len());
+        let mut next_idx = draft.len();
+        for (j, &d) in draft.iter().enumerate() {
+            let pred = preds[j];
+            if pred == d && !eos.contains(&pred) {
+                accepted.push(d);
+            } else {
+                next_idx = j;
+                break;
+            }
+        }
+        if next_idx < draft.len() {
+            let keep_len = p0 + next_idx + 1;
+            self.toks.truncate(keep_len);
+            if !self.capture_layers.is_empty() { self.pending_feats.truncate(pf0 + next_idx + 1); }
+            if let Some(d) = self.dev.as_mut() { d.set_pos(keep_len); }
+        }
+        (accepted, preds[next_idx])
+    }
 }
 
 /// Matches `draft` against greedy argmax predictions in `logits[0..draft.len()]`, stopping at the first mismatch or EOS.
@@ -683,7 +784,7 @@ mod tests {
         let mut m = MuseModel {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
             k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
-            cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![],
+            cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![], dev: None,
         };
         let (accepted, _) = m.verify_greedy(0, &[1; 15], &[]);
         assert!(accepted.is_empty());

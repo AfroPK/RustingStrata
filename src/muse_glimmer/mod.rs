@@ -515,18 +515,16 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
 // Decoding
 // ---------------------------------------------------------------------------------------------------------------
 
-// Count the anchor in the block size. Grow only on a full match and back off
-// when most proposals were wasted. Keep the decision local to this response.
+// Count the anchor in the block size. Stay >= 4 so verify always hits the RDNA2 gemv_q_m8 kernel (nt >= 3),
+// grow on a full match, step down on low acceptance, and briefly pause on a total miss at block 4.
 fn next_block(block: usize, accepted: usize, max: usize) -> (usize, usize) {
-    // A miss even at one proposal costs a full draft pass. Decode four
-    // tokens directly before probing with one proposal again.
+    let min_b = 4.min(max);
     if accepted + 1 == block {
         ((block * 2).min(max), 0)
-    } else if block == 2 {
-        (2, 4)
+    } else if block <= min_b && accepted == 0 {
+        (min_b, 2)
     } else if accepted < block / 2 {
-        // Fall back to a single four-row GPU launch after a wide miss.
-        (if block > 4 { 4 } else { 2 }, 0)
+        ((block / 2).max(min_b), 0)
     } else {
         (block, 0)
     }
@@ -551,7 +549,7 @@ fn decode_tokens(
     let mut block = fixed.or(start_block).unwrap_or(4).clamp(2, max_block);
     let mut pause = 0;
     let has_drafter = df.is_some() && spec_on;
-    if !has_drafter { m.take_pending_feats(); }
+    if !has_drafter { m.drop_pending_feats(); }
     let (mut out, mut shown) = (Vec::new(), 0usize);
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
         let s = tok.decode(out).unwrap_or_default();
@@ -561,8 +559,10 @@ fn decode_tokens(
         }
         true
     };
+    let fast_gpu = lim.is_none() && m.device().is_some();
+    let mut next_id = if fast_gpu { crate::grammar::greedy(&mut None, &mut logits) } else { 0 };
     while out.len() < n {
-        let next = crate::grammar::greedy(lim, &mut logits);
+        let next = if fast_gpu { next_id } else { crate::grammar::greedy(lim, &mut logits) };
         if eos.contains(&next) { return (out, true); }
         out.push(next);
         if !emit(&out, &mut shown) { break; }
@@ -581,14 +581,21 @@ fn decode_tokens(
             let draft = dflash.draft_block(next, m, k_eff);
             let t2 = std::time::Instant::now();
             if !draft.is_empty() {
-                let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
+                let accepted = if fast_gpu {
+                    let (acc, nid) = m.verify_greedy_ids(next, &draft, &eos);
+                    next_id = nid;
+                    acc
+                } else {
+                    let (acc, next_logits) = m.verify_greedy(next, &draft, &eos);
+                    logits = next_logits;
+                    acc
+                };
                 if dbg { eprintln!("muse dbg: commit_ctx {:.1} ms, draft_block({k_eff}->{}) {:.1} ms, verify({}) {:.1} ms, accepted {}", (t1-t0).as_secs_f64()*1e3, draft.len(), (t2-t1).as_secs_f64()*1e3, draft.len()+1, t2.elapsed().as_secs_f64()*1e3, accepted.len()); }
                 if fixed.is_none() && draft.len() == block - 1 {
                     (block, pause) = next_block(block, accepted.len(), max_block);
                 }
                 drafts.0 += draft.len();
                 drafts.1 += accepted.len();
-                logits = next_logits;
                 for t in accepted {
                     out.push(t);
                     if !emit(&out, &mut shown) { return (out, false); }
@@ -597,15 +604,58 @@ fn decode_tokens(
                 continue;
             }
         }
-        logits = m.step(next);
-        if !has_drafter { m.take_pending_feats(); }
+        if fast_gpu {
+            next_id = m.step_greedy(next);
+        } else {
+            logits = m.step(next);
+        }
+        if !has_drafter { m.drop_pending_feats(); }
     }
     (out, false)
+}
+
+/// Public benchmark helper: decode up to `n` tokens with optional DFlash-2 drafter, returning `(tokens_generated, drafts_proposed, drafts_accepted)`.
+pub fn bench_decode(
+    m: &mut forward::MuseModel,
+    df: Option<&mut dflash::MuseDFlash>,
+    tok: &Tokenizer,
+    logits: Vec<f32>,
+    n: usize,
+) -> (usize, usize, usize) {
+    let mut drafts = (0, 0);
+    let mut no_lim = None;
+    let (out, _) = decode_tokens(m, df, tok, &mut no_lim, logits, n, &mut drafts, |_| true);
+    (out.len(), drafts.0, drafts.1)
 }
 
 fn show(s: &str) -> bool {
     print!("{s}");
     std::io::stdout().flush().is_ok()
+}
+
+/// Run one draft + verify per block size of the decode ladder (2, 4, 8, 16) on a throwaway context, so the Vulkan
+/// pipelines of those verify/draft widths are created before the first request instead of stalling it (each new
+/// width costs seconds of driver compiles). `STRATA_MUSE_WARM=0` skips it.
+fn warm_spec(m: &mut forward::MuseModel, df: &mut dflash::MuseDFlash, tok: &Tokenizer) {
+    if m.device().is_none() || std::env::var("STRATA_MUSE_WARM").ok().as_deref() == Some("0") { return; }
+    let t0 = std::time::Instant::now();
+    let mut ids = tok.encode("The quick brown fox jumps over the lazy dog.").unwrap_or_default();
+    ids.insert(0, tok.token_id(BOS).unwrap_or(200000));
+    let seq: Vec<(u32, Option<&[f32]>)> = ids.iter().map(|&t| (t, None)).collect();
+    let mut logits = m.prefill_seq_with(&seq, |m| { let feats = m.take_pending_feats(); df.commit_ctx(&feats, m.device()); });
+    let mut anchor = crate::grammar::greedy(&mut None, &mut logits);
+    let max_block = df.block_size.max(2);
+    for b in [2usize, 4, 8, 16].into_iter().filter(|&b| b <= max_block) {
+        let feats = m.take_pending_feats();
+        df.commit_ctx(&feats, m.device());
+        let draft = df.draft_block(anchor, m, b - 1);
+        if draft.is_empty() { break; }
+        let (_, next) = m.verify_greedy_ids(anchor, &draft, &[]);
+        anchor = next;
+    }
+    m.reset();
+    df.reset();
+    crate::say!("muse: DFlash verify/draft pipelines warmed in {:.1} s", t0.elapsed().as_secs_f64());
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -717,6 +767,7 @@ pub fn serve<'a>(
     let mut df = draft_model.as_deref().map(|p| dflash::MuseDFlash::open(p, m.device_backend())).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); if let Some(d) = df.as_mut() { d.reset(); } })?;
+    if let Some(d) = df.as_mut() { warm_spec(&mut m, d, tok); }
     let projector = mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     let max_ctx = m.cfg.n_ctx;
@@ -809,15 +860,15 @@ mod tests {
     #[test]
     fn muse_block_tracks_acceptance_within_drafter_limits() {
         let mut b = 4;
-        for (accepted, expected) in [(3, 8), (7, 16), (15, 16), (11, 16), (3, 4),
-                                     (1, 2), (0, 2), (1, 4), (2, 4)] {
+        for (accepted, expected) in [(3, 8), (7, 16), (15, 16), (11, 16), (3, 8),
+                                     (1, 4), (0, 4), (2, 4)] {
             (b, _) = next_block(b, accepted, 16);
             assert_eq!(b, expected);
         }
         assert_eq!(next_block(4, 3, 6), (6, 0));
         assert_eq!(next_block(2, 1, 2), (2, 0));
-        assert_eq!(next_block(2, 0, 16), (2, 4));
-        assert_eq!(next_block(2, 1, 16), (4, 0));
+        assert_eq!(next_block(4, 0, 16), (4, 2));
+        assert_eq!(next_block(2, 0, 2), (2, 2));
     }
 
     #[test]

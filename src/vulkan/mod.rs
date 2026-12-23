@@ -54,6 +54,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
+    ("gemv_q_m8", include_bytes!("spv/gemv_q_m8.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
@@ -266,6 +267,10 @@ struct Inner {
     gfx11: bool,
     /// AMD RDNA2 (gfx103x, e.g. RX 6750 XT): takes the r2 batched GEMM kernels (gemmi_r2 / gemm_f_r2).
     rdna2: bool,
+    /// Use RDNA2 small-M tiled quantized GEMV (`gemv_q_m8`) unless `STRATA_VK_NO_M8` is set.
+    m8: bool,
+    /// gemv_q_m8 rows per wave forced by STRATA_VK_M8_RPW (2 or 4; 0 = by size, `Vk::m8_cfg`).
+    m8_rpw: u32,
     /// gemv_q: a matrix with fewer rows than this many workgroups (rows / 8) splits each row over several subgroups
     /// (0 = never, except on Intel: 128).
     gemv_wgs: u32,
@@ -306,6 +311,11 @@ struct Inner {
     stats: bool,
     /// The one pipeline layout: a 128-byte push constant range (the Vulkan minimum), no descriptor sets.
     layout: vk::PipelineLayout,
+    /// Pipeline cache shared by every pipeline, loaded from and saved to `pcache_file` (STRATA_VK_PIPELINE_CACHE, or
+    /// %LOCALAPPDATA%/rustingstrata by default; `0` turns the file off): a warm start skips the seconds of shader compiles
+    /// a new verify width (gemv_q NT, attention, ...) otherwise costs on its first forward.
+    pcache: vk::PipelineCache,
+    pcache_file: Option<std::path::PathBuf>,
     st: Mutex<State>,
 }
 
@@ -383,6 +393,9 @@ struct State {
     /// waits before it), names in order, and per-name totals (ns, calls)
     /// printed on drop.
     prof: Option<(vk::QueryPool, Vec<String>, HashMap<String, (u64, usize)>)>,
+    /// Pipelines created since `Inner::pcache` was last written to disk, and when that was.
+    pnew: usize,
+    psaved: std::time::Instant,
     /// The prefill position last read from a `step` buffer, and that buffer's address. A host copy into the buffer
     /// clears it, so a chunk reads it once, not once per layer.
     step_pos: Option<(u64, usize)>,
@@ -406,6 +419,7 @@ impl Drop for Mem {
 impl Drop for Inner {
     fn drop(&mut self) {
         let st = self.st.get_mut().unwrap_or_else(|e| e.into_inner());
+        if st.pnew > 0 { save_pcache(&self.dev, self.pcache, self.pcache_file.as_deref()); }
         if let Some((_, _, tot)) = &st.prof {
             let scale = self.ts_period as f64;
             let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
@@ -430,6 +444,7 @@ impl Drop for Inner {
             self.dev.destroy_semaphore(self.csem, None);
             self.dev.destroy_semaphore(self.tsem, None);
             for &p in st.pipes.values() { self.dev.destroy_pipeline(p, None) }
+            self.dev.destroy_pipeline_cache(self.pcache, None);
             self.dev.destroy_pipeline_layout(self.layout, None);
             self.dev.destroy_device(None);
             self.instance.destroy_instance(None);
@@ -682,7 +697,25 @@ impl Vk {
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
-            prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
+            prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None,
+            pnew: 0, psaved: std::time::Instant::now() };
+        // Pipeline cache: the file's header must name this device and driver (the driver checks it too).
+        let pcache_file = match std::env::var_os("STRATA_VK_PIPELINE_CACHE") {
+            Some(v) if v == "0" => None,
+            Some(v) => Some(std::path::PathBuf::from(v)),
+            None => std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+                .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from))
+                .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+                .map(|d| d.join("rustingstrata").join(format!("vk-pipelines-{:04x}-{:04x}-{:08x}.bin",
+                    dev_props.vendor_id, dev_props.device_id, dev_props.driver_version))),
+        };
+        let init = pcache_file.as_ref().and_then(|f| std::fs::read(f).ok()).filter(|d| d.len() >= 32
+            && u32::from_le_bytes(d[8..12].try_into().unwrap()) == dev_props.vendor_id
+            && u32::from_le_bytes(d[12..16].try_into().unwrap()) == dev_props.device_id
+            && d[16..32] == dev_props.pipeline_cache_uuid).unwrap_or_default();
+        let pcache = unsafe { dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&init), None) }
+            .or_else(|_| unsafe { dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) })?;
+        if !init.is_empty() { crate::detail!("vulkan: pipeline cache {} ({} KB)", pcache_file.as_ref().unwrap().display(), init.len() >> 10); }
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
@@ -699,7 +732,9 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, rdna2, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let m8 = rdna2 && std::env::var_os("STRATA_VK_NO_M8").is_none();
+        let m8_rpw = std::env::var("STRATA_VK_M8_RPW").ok().and_then(|v| v.parse::<u32>().ok()).filter(|r| *r == 2 || *r == 4).unwrap_or(0);
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, rdna2, m8, m8_rpw, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, pcache, pcache_file, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1075,7 +1110,7 @@ impl Inner {
             let stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
             if self.request_sg { stage.push_next(&mut sub) } else { stage }
         };
-        let r = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(),
+        let r = unsafe { self.dev.create_compute_pipelines(self.pcache,
             &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)
                 .flags(if self.stats { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() })], None) };
         unsafe { self.dev.destroy_shader_module(m, None) };
@@ -1089,8 +1124,30 @@ impl Inner {
             eprintln!("vk stats {name} {spec:?}: {}", v.collect::<Vec<_>>().join(", "));
         }
         st.pipes.insert((name, spec.to_vec()), p);
+        st.pnew += 1;
+        // Written at most every 5 s while pipelines are being created (and on drop): a server stopped by a signal
+        // never drops, and its first replies are what the cache is for.
+        if st.psaved.elapsed() >= std::time::Duration::from_secs(5) { self.save_pcache(st); }
         Ok(p)
     }
+
+    /// Write the pipeline cache to its file now if pipelines were created since the last write.
+    fn save_pcache(&self, st: &mut State) {
+        if st.pnew == 0 { return; }
+        save_pcache(&self.dev, self.pcache, self.pcache_file.as_deref());
+        st.pnew = 0;
+        st.psaved = std::time::Instant::now();
+    }
+}
+
+/// `vkGetPipelineCacheData` of `cache` into `file` (through a temporary file and a rename, so a reader never sees half).
+fn save_pcache(dev: &ash::Device, cache: vk::PipelineCache, file: Option<&std::path::Path>) {
+    let Some(file) = file else { return };
+    let Ok(data) = (unsafe { dev.get_pipeline_cache_data(cache) }) else { return };
+    if data.len() < 32 { return; }
+    if let Some(dir) = file.parent() { let _ = std::fs::create_dir_all(dir); }
+    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, &data).is_ok() && std::fs::rename(&tmp, file).is_err() { let _ = std::fs::remove_file(&tmp); }
 }
 
 impl Vk {
@@ -1196,6 +1253,12 @@ impl Vk {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
+                "gemv_q_m8" => {
+                    let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
+                    let (r1, r2, cols, nt) = (rd(44), rd(48), rd(52), rd(56));
+                    let cfg = format!("m{nt} t{}r{}", spec.get(5).copied().unwrap_or(0), spec.get(6).copied().unwrap_or(0));
+                    if r2 > 0 { format!("gemv_q_m8{ty} {r1}+{r2}x{cols} {cfg}") } else { format!("gemv_q_m8{ty} {r1}x{cols} {cfg}") }
+                }
                 "gemv_f" => format!("{label} {}x{}", rd(36), rd(32)),
                 _ => label.to_string(),
             };
@@ -1265,6 +1328,17 @@ impl Vk {
         let rows = 32 * 128 * nc as usize / 32 / dk.max(1);  // = 32 / L: rows per 32 lanes, what the grid divides by
         ensure!(dv % (sgs as usize / l) == 0 && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
         Ok((nc, sgs, rows))
+    }
+    /// gemv_q_m8 (RDNA2, 3..=TMAX tokens, whole super-blocks, no row split): its specialization (`wspec`, tokens per
+    /// lane TPL, rows per wave RPW) and grid for `rows` x `cols` over `nt` tokens; None keeps gemv_q. A workgroup takes
+    /// 2 TPL tokens (TPL 2 / 4 / 8 for up to 4 / 8 / 16) and 8 RPW rows; RPW 2 when RPW 4 would leave fewer than 320
+    /// workgroups (8 per CU on the 40-CU RX 6750 XT), e.g. the 6656-row down projection.
+    fn m8_cfg(&self, ty: GgmlType, rows: usize, cols: usize, nt: usize, split: u32) -> Option<(Vec<u32>, [usize; 3])> {
+        if !self.0.m8 || nt < 3 || split != 1 || !cols.is_multiple_of(256) { return None; }
+        let tpl: usize = if nt <= 4 { 2 } else if nt <= 8 { 4 } else { 8 };
+        let gy = nt.div_ceil(2 * tpl);
+        let rpw: usize = match self.0.m8_rpw { 0 => if rows.div_ceil(32) * gy < 320 { 2 } else { 4 }, r => r as usize };
+        Some(([&self.wspec(ty)[..], &[tpl as u32, rpw as u32]].concat(), [rows.div_ceil(8 * rpw), gy, 1]))
     }
     fn wspec(&self, ty: GgmlType) -> [u32; 5] {
         let id = (0..256).find(|&i| GgmlType::from_u32(i).is_ok_and(|t| t == ty)).unwrap();
@@ -1839,6 +1913,10 @@ impl Backend for Vk {
             self.1.addr()
         };
         let split = self.gemv_split(w.rows, w.cols);
+        if let Some((m8_spec, grid)) = self.m8_cfg(w.ty, w.rows, w.cols, nt, split) {
+            return self.run("gemv_q_m8", &m8_spec, grid,
+                &[&w.ptr, &xq, &y, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &(nt as u32), &w.scale, &1.0f32]);
+        }
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
         self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
@@ -1854,9 +1932,14 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        let split = self.gemv_split(a.rows + b.rows, a.cols);
+        let tot = a.rows + b.rows;
+        let split = self.gemv_split(tot, a.cols);
+        if let Some((m8_spec, grid)) = self.m8_cfg(a.ty, tot, a.cols, nt, split) {
+            return self.run("gemv_q_m8", &m8_spec, grid,
+                &[&a.ptr, &xq, &ya, &b.ptr, &yb, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &(nt as u32), &a.scale, &b.scale]);
+        }
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
-        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
+        self.run("gemv_q", &spec, [tot.div_ceil(8 / split as usize), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
     }
     fn supports_gemv_rows(&self) -> bool { true }

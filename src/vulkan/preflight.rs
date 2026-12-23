@@ -54,6 +54,11 @@ impl Vk {
                         let _ = self.0.pipeline(&mut st, "moe_gemv_q", &[&ws[..], &[nm]].concat());
                     }
                     let _ = self.0.pipeline(&mut st, "moe_down_combine", &ws);
+                    if self.0.m8 {  // gemv_q_m8 (`Vk::m8_cfg`): verify blocks of 5..8 and 9..16 tokens, RPW 4 and 2
+                        for (tpl, rpw) in [(4u32, 4u32), (8, 4), (4, 2), (8, 2)] {
+                            let _ = self.0.pipeline(&mut st, "gemv_q_m8", &[&ws[..], &[tpl, rpw]].concat());
+                        }
+                    }
                 } else {
                     for nt in [1u32, 3, 5, 9, 17] {
                         for wpb in [1u32, 8] {
@@ -82,6 +87,7 @@ impl Vk {
             for name in ["swiglu_q", "quant_xq"] {
                 let _ = self.0.pipeline(&mut st, name, &[self.0.llama]);
             }
+            self.0.save_pcache(&mut st);
         }
         Ok(())
     }
@@ -118,6 +124,7 @@ impl Vk {
                 else if self.0.coop_i8 == 16 { push("gemmi_16", ws.clone()); push("gemmi_s_16", ws.clone()); }
                 else if !no_i8 { push(if self.0.mm { "gemmi_mm" } else { "gemmi_dp" }, ws.clone()); }
                 for nt in 1..=4 { push("gemv_q", [&ws[..], &[nt]].concat()); }
+                if self.0.m8 { push("gemv_q_m8", [&ws[..], &[8, 4]].concat()); }  // TPL 8: the most shared memory
                 for nm in [1u32, 4, 8, 17] { push("moe_gemv_q", [&ws[..], &[nm]].concat()); }
                 push("dequant", ws.clone());
             } else {

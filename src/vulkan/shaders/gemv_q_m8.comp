@@ -1,0 +1,163 @@
+#version 460
+#pragma use_vulkan_memory_model
+// RDNA2 small-M batched GEMV (M = 3..16 tokens, e.g. DFlash-2 verify / draft blocks) over quant_xq activations:
+// y[t * ys + row] = W[row] . x[t] for t < nt, with the dual-matrix form of gemvq2 (rows..rows+rows2 from w2 into y2).
+//
+// v2 (register-tiled, no weight LDS, one barrier per super-block):
+// - A workgroup is 8 wave32s; each wave owns RPW rows (8 RPW rows a workgroup) and MT = 2 TPL tokens.
+// - Each lane decodes its 8 values of every row's super-block with qw_sb (sub = lane, as gemv_q), then takes its
+//   partner lane's 8 (shuffle xor 1), so lane 2k + h holds all 16 values of slot k (one weight scale, one x scale).
+//   Lane 2k + h then dots slot k against tokens 2i + h (i < TPL): 4 dp4a per float scale step instead of 2.
+// - Weights never touch LDS: the waves run independently except for the x double buffer (as gemv_q STREAM_LDS).
+// - x (MT tokens x 256 int8) is double-buffered in LDS, token stride 80 dwords so tokens 2i and 2i + 1 (the h = 0 / 1
+//   lanes) read disjoint banks: ds_read_b64 of the own half and the partner half are conflict-free.
+// - The next super-block's x is loaded while this one is decoded and computed, then stored before the one barrier.
+// - The sums over the 16 slots are a 4-step shuffle-xor butterfly (masks 2..16, within a logical 32-lane warp).
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+
+layout(push_constant) uniform P {
+    U8 w; U32 xq; F32 y; uint64_t w2; uint64_t y2; uint ys; uint rows; uint rows2; uint cols; uint nt; float sc1; float sc2;
+} p;
+// Tokens per lane (2, 4 or 8): the workgroup takes MT = 2 TPL tokens (grid y = ceil(nt / MT)).
+layout(constant_id = 5) const uint TPL = 4;
+// Rows per wave (2 or 4): the workgroup takes 8 RPW rows (grid x = ceil((rows + rows2) / (8 RPW))).
+layout(constant_id = 6) const uint RPW = 4;
+const uint MT = 2u * TPL;
+// uvec2 per token row of s_x: 32 for the 256 values + 8 pad (80 dwords: token 2i + 1 lands 16 banks after token 2i).
+const uint XS2 = 40u;
+// uvec2 loads of x per invocation per super-block (MT * 32 of them over 256 invocations).
+const uint NXL = (MT * 32u + 255u) / 256u;
+
+shared uvec2 s_x[2u * MT * XS2];
+shared float s_xd[2u * MT * 8u];
+shared float s_msx[MIN ? (2u * MT * 16u) : 1u];
+
+void main() {
+    uint warp = WARP, lane = LANE, tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.y * MT;
+    uint n0 = gl_WorkGroupID.x * (8u * RPW);
+    uint tot = p.rows + p.rows2;
+    if (m0 >= p.nt || n0 >= tot) return;
+
+    load_tables();
+
+    U32x2 xq2 = U32x2(uint64_t(p.xq));
+    F32 xd = F32(uint64_t(p.xq) + p.nt * p.cols);
+    uint c8 = p.cols >> 3u, c32 = p.cols >> 5u, nsb = p.cols >> 8u, rb = rowb(p.cols);
+
+    // Rows of this wave, clamped: a dead row decodes the last live row and its sums are never stored.
+    bool r_sec[RPW];
+    uint r_off[RPW];
+    [[unroll]] for (uint k = 0u; k < RPW; k++) {
+        uint row = min(n0 + warp * RPW + k, tot - 1u);
+        r_sec[k] = row >= p.rows;
+        r_off[k] = (r_sec[k] ? row - p.rows : row) * rb;
+    }
+    uint h = lane & 1u, ks = lane >> 1u;  // token parity and 16-value slot of this lane
+
+    // x loader: uvec2 number (tid + 256 j) of the MT x 32 of a super-block is token (that >> 5), uvec2 (that & 31),
+    // read from token min(m0 + token, nt - 1) (dead tokens load a live row; their sums are never stored).
+    uvec2 xv[NXL];
+    float dv[NXL];
+
+    // Prologue: x of super-block 0 into buffer 0.
+    [[unroll]] for (uint j = 0u; j < NXL; j++) {
+        uint idx = tid + 256u * j, tt = min(idx >> 5u, MT - 1u), u2 = idx & 31u, src = min(m0 + tt, p.nt - 1u);
+        xv[j] = xq2.v[src * c8 + u2];
+        dv[j] = xd.v[src * c32 + (u2 >> 2u)];
+    }
+    [[unroll]] for (uint j = 0u; j < NXL; j++) {
+        uint idx = tid + 256u * j, tt = idx >> 5u, u2 = idx & 31u;
+        if (idx < MT * 32u) {
+            s_x[tt * XS2 + u2] = xv[j];
+            if ((u2 & 3u) == 0u) s_xd[tt * 8u + (u2 >> 2u)] = dv[j];
+            if (MIN) {
+                int s8 = dotPacked4x8EXT(0x01010101, int(xv[j].x)) + dotPacked4x8EXT(0x01010101, int(xv[j].y));
+                int s16 = s8 + subgroupShuffleXor(s8, 1u);
+                if ((u2 & 1u) == 0u) s_msx[tt * 16u + (u2 >> 1u)] = -dv[j] * float(s16);
+            }
+        }
+    }
+    barrier();
+
+    precise float acc[RPW][TPL];
+    [[unroll]] for (uint k = 0u; k < RPW; k++)
+        [[unroll]] for (uint i = 0u; i < TPL; i++) acc[k][i] = 0.0;
+
+    [[dont_unroll]] for (uint s = 0u; s < nsb; s++) {
+        uint cur = s & 1u, nxt = cur ^ 1u;
+        // 1. Issue the loads of the next super-block's x (the last iteration reloads its own into the idle buffer).
+        uint sn = min(s + 1u, nsb - 1u);
+        [[unroll]] for (uint j = 0u; j < NXL; j++) {
+            uint idx = tid + 256u * j, tt = min(idx >> 5u, MT - 1u), u2 = idx & 31u, src = min(m0 + tt, p.nt - 1u);
+            xv[j] = xq2.v[src * c8 + sn * 32u + u2];
+            dv[j] = xd.v[src * c32 + sn * 8u + (u2 >> 2u)];
+        }
+
+        // 2. Decode this super-block of the wave's rows; each lane takes its partner's 8 values too.
+        uint lo[RPW], hi[RPW], pl[RPW], ph[RPW];
+        float d[RPW], mn[RPW];
+        [[unroll]] for (uint k = 0u; k < RPW; k++) {
+            U8 wt = r_sec[k] ? U8(p.w2) : p.w;
+            qw_sb(wt, r_off[k] + s * SBB, lane, true, lo[k], hi[k], d[k], mn[k]);
+            pl[k] = subgroupShuffleXor(lo[k], 1u);
+            ph[k] = subgroupShuffleXor(hi[k], 1u);
+        }
+
+        // 3. Slot ks of tokens 2i + h: own half (xa, matches lo/hi) and partner half (xc, matches pl/ph).
+        uint xb = cur * (MT * XS2), db = cur * (MT * 8u), mb = cur * (MT * 16u);
+        [[unroll]] for (uint i = 0u; i < TPL; i++) {
+            uint t = 2u * i + h;
+            uint xo = xb + t * XS2 + 2u * ks + h;
+            uvec2 xa = s_x[xo], xc = s_x[xo ^ 1u];
+            float dx = s_xd[db + t * 8u + (ks >> 1u)];
+            float sx = MIN ? s_msx[mb + t * 16u + ks] : 0.0;
+            [[unroll]] for (uint k = 0u; k < RPW; k++) {
+                int dot = dotPacked4x8EXT(int(lo[k]), int(xa.x)) + dotPacked4x8EXT(int(hi[k]), int(xa.y))
+                        + dotPacked4x8EXT(int(pl[k]), int(xc.x)) + dotPacked4x8EXT(int(ph[k]), int(xc.y));
+                acc[k][i] = fma(d[k] * dx, float(dot), acc[k][i]);
+                if (MIN) acc[k][i] = fma(mn[k], sx, acc[k][i]);
+            }
+        }
+
+        // 4. Store the next x into the idle buffer (nobody reads it until after the barrier).
+        uint xbn = nxt * (MT * XS2), dbn = nxt * (MT * 8u), mbn = nxt * (MT * 16u);
+        [[unroll]] for (uint j = 0u; j < NXL; j++) {
+            uint idx = tid + 256u * j, tt = idx >> 5u, u2 = idx & 31u;
+            if (idx < MT * 32u) {
+                s_x[xbn + tt * XS2 + u2] = xv[j];
+                if ((u2 & 3u) == 0u) s_xd[dbn + tt * 8u + (u2 >> 2u)] = dv[j];
+                if (MIN) {
+                    int s8 = dotPacked4x8EXT(0x01010101, int(xv[j].x)) + dotPacked4x8EXT(0x01010101, int(xv[j].y));
+                    int s16 = s8 + subgroupShuffleXor(s8, 1u);
+                    if ((u2 & 1u) == 0u) s_msx[mbn + tt * 16u + (u2 >> 1u)] = -dv[j] * float(s16);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // 5. Sum over the 16 slots (lanes of equal parity) and store: lane h holds token 2i + h.
+    [[unroll]] for (uint k = 0u; k < RPW; k++) {
+        uint row = n0 + warp * RPW + k;
+        bool sec = row >= p.rows;
+        F32 y = sec ? F32(p.y2) : p.y;
+        uint lr = sec ? (row - p.rows) : row;
+        uint ys = sec ? p.rows2 : p.ys;
+        float sc = sec ? p.sc2 : p.sc1;
+        [[unroll]] for (uint i = 0u; i < TPL; i++) {
+            float v = acc[k][i];
+            v += subgroupShuffleXor(v, 2u);
+            v += subgroupShuffleXor(v, 4u);
+            v += subgroupShuffleXor(v, 8u);
+            v += subgroupShuffleXor(v, 16u);
+            uint t = m0 + 2u * i + h;
+            if (ks == 0u && row < tot && t < p.nt) y.v[t * ys + lr] = v * sc;
+        }
+    }
+}

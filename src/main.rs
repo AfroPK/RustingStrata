@@ -4311,7 +4311,68 @@ bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4M
     k
 }, rusting_strata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
 bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
-bench_tokenwise!(bench_muse, rusting_strata::muse_glimmer::forward::MuseModel);
+fn bench_muse(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
+    rusting_strata::muse_glimmer::gpu_defaults();
+    let tok = Tokenizer::from_gguf(g)?;
+    let mut m = rusting_strata::muse_glimmer::forward::MuseModel::new(g)?;
+    let mut df = engine.draft_model.as_deref()
+        .map(|p| rusting_strata::muse_glimmer::dflash::MuseDFlash::open(p, m.device_backend()))
+        .transpose()?;
+    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
+    let mut results = Vec::with_capacity(pp.len());
+    if let Some(&n) = pp.first() {
+        m.reset();
+        if let Some(d) = df.as_mut() { d.reset(); }
+        let ids = prose(&tok, n)?;
+        let seq: Vec<(u32, Option<&[f32]>)> = ids.iter().map(|&t| (t, None)).collect();
+        m.prefill_seq_with(&seq, |m| {
+            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
+        });
+    }
+    for &n in pp {
+        let ids = prose(&tok, n)?;
+        let seq: Vec<(u32, Option<&[f32]>)> = ids.iter().map(|&t| (t, None)).collect();
+        let (mut p, mut d_stat) = (Vec::new(), Vec::new());
+        let (mut tot_prop, mut tot_acc) = (0usize, 0usize);
+        for _ in 0..reps {
+            m.reset();
+            if let Some(d) = df.as_mut() { d.reset(); }
+            let t = Instant::now();
+            let logits = m.prefill_seq_with(&seq, |m| {
+                if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
+            });
+            p.push(n as f64 / t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            let (k, prop, acc) = rusting_strata::muse_glimmer::bench_decode(&mut m, df.as_mut(), &tok, logits, tg);
+            d_stat.push(k as f64 / t.elapsed().as_secs_f64());
+            tot_prop += prop;
+            tot_acc += acc;
+        }
+        let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d_stat));
+        if tot_prop > 0 {
+            println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s | dflash accept {}/{} ({:.1}%)",
+                prefill.text(), decode_stat.text(), tot_acc, tot_prop, 100.0 * tot_acc as f64 / tot_prop as f64);
+        } else {
+            println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
+        }
+        results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
+    }
+    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let meta = BenchMeta {
+        backend,
+        backend_arg: engine.backend.as_deref(),
+        device: if backend == "cpu" { &[] } else { &engine.device },
+        model,
+        ctx: engine.ctx,
+        chunk: 256,
+        kv: &engine.kv,
+        mtp: 0,
+        tg,
+        reps,
+    };
+    write_bench_json(json_out, &meta, &results, expert.as_ref())
+}
 
 /// `strata bench` for Gemma 4, with the `gpu_defaults` of its generate and chat paths.
 fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {

@@ -17,18 +17,61 @@ layout(constant_id = 5) const uint NT = 1;
 // SPLIT subgroups share one row (8 / SPLIT rows per workgroup, each taking every SPLIT-th super-block): few-row matrices then
 // fill the GPU. 1 keeps the CUDA summation order; more changes the float rounding slightly (the host asks for it by size).
 layout(constant_id = 6) const uint SPLIT = 1;
-shared float gq_red[8 * NT];
+const bool STREAM_LDS = (SPLIT == 1u) && (NT >= 2u);
+const uint DB = (NT <= 8u) ? 2u : 1u;
+shared float gq_red[SPLIT > 1u ? (8u * NT) : 1u];
+shared uvec2 s_xq[STREAM_LDS ? (DB * NT * 32u) : 1u];
+shared float s_xd[STREAM_LDS ? (DB * NT * 8u) : 1u];
+shared float s_msx[(STREAM_LDS && MIN) ? (DB * NT * 32u) : 1u];
 
 void sb_step(F32 xd, U8 w, uint row, uint lane, uint s, bool full, inout precise float acc[NT]) {
     uint lo, hi; float d, m;
     qw_sb(w, row * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
+    U32x2 xq2 = U32x2(uint64_t(p.xq));
     [[unroll]] for (uint t = 0; t < NT; t++) {
-        uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
-        int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
-        int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
-        float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
+        uvec2 xv = xq2.v[(t * p.cols + s * 256u) / 8u + lane];
+        int dot = dotPacked4x8EXT(int(lo), int(xv.x)) + dotPacked4x8EXT(int(hi), int(xv.y));
+        int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(xv.x)) + dotPacked4x8EXT(0x01010101, int(xv.y))) : 0;
+        float dx = xd.v[(t * p.cols + s * 256u) / 32u + (lane >> 2u)];
         acc[t] = fma(d * dx, float(dot), acc[t]);
         if (MIN) acc[t] = fma(-(m * dx), float(sx), acc[t]);  // types with a min
+    }
+}
+
+void load_sb(U32x2 xq2, F32 xd, uint tid, uint s, uint c8, uint c32, uint buf_idx) {
+    uint qbase = s * 32u;
+    uint dbase = s * 8u;
+    uint q_off = buf_idx * (NT * 32u);
+    uint d_off = buf_idx * (NT * 8u);
+    for (uint idx = tid; idx < NT * 32u; idx += 256u) {
+        uint t = idx >> 5u;
+        uint l = idx & 31u;
+        uvec2 xv = xq2.v[t * c8 + qbase + l];
+        s_xq[q_off + idx] = xv;
+        if (MIN) {
+            int sx = dotPacked4x8EXT(0x01010101, int(xv.x)) + dotPacked4x8EXT(0x01010101, int(xv.y));
+            float dx = xd.v[t * c32 + dbase + (l >> 2u)];
+            s_msx[q_off + idx] = -dx * float(sx);
+        }
+    }
+    for (uint idx = tid; idx < NT * 8u; idx += 256u) {
+        uint t = idx >> 3u;
+        uint g = idx & 7u;
+        s_xd[d_off + idx] = xd.v[t * c32 + dbase + g];
+    }
+}
+
+void sb_step_stream(U8 w, uint row, uint rb, uint lane, uint s, uint buf_idx, inout precise float acc[NT]) {
+    uint lo, hi; float d, m;
+    qw_sb(w, row * rb + s * SBB, lane, true, lo, hi, d, m);
+    uint q_base = buf_idx * (NT * 32u) + lane;
+    uint d_base = buf_idx * (NT * 8u) + (lane >> 2u);
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        uvec2 xv = s_xq[q_base + t * 32u];
+        int dot = dotPacked4x8EXT(int(lo), int(xv.x)) + dotPacked4x8EXT(int(hi), int(xv.y));
+        float dx = s_xd[d_base + t * 8u];
+        acc[t] = fma(d * dx, float(dot), acc[t]);
+        if (MIN) acc[t] = fma(m, s_msx[q_base + t * 32u], acc[t]);
     }
 }
 
@@ -37,16 +80,41 @@ void main() {
     uint row = gl_WorkGroupID.x * rpw + WARP / SPLIT, lane = LANE, tot = p.rows + p.rows2;
     load_tables();
     bool live = row < tot;
-    if (SPLIT == 1 && !live) return;
+    if (SPLIT == 1 && !STREAM_LDS && !live) return;
     bool sec = row >= p.rows;
     U8 w = sec ? U8(p.w2) : p.w;
     uint lr = sec ? (row - p.rows) : row;
-    uint wrow = (!sec && uint64_t(p.ids) != 0) ? uint(p.ids.v[lr]) : lr;
+    uint wrow = (live && !sec && uint64_t(p.ids) != 0) ? uint(p.ids.v[lr]) : lr;
     F32 xd = F32(uint64_t(p.xq) + NT * p.cols);
     uint nsb = p.cols >> 8;
     precise float acc[NT];
     [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
-    if (SPLIT == 1) {
+    if (STREAM_LDS) {
+        U32x2 xq2 = U32x2(uint64_t(p.xq));
+        uint tid = gl_LocalInvocationID.x;
+        uint rb = rowb(p.cols);
+        uint c8 = p.cols >> 3u;
+        uint c32 = p.cols >> 5u;
+        if (nsb > 0u) {
+            if (DB == 2u) {
+                load_sb(xq2, xd, tid, 0u, c8, c32, 0u);
+                barrier();
+                [[dont_unroll]] for (uint s = 0u; s < nsb; s++) {
+                    uint cur = s & 1u;
+                    if (s + 1u < nsb) load_sb(xq2, xd, tid, s + 1u, c8, c32, cur ^ 1u);
+                    if (live) sb_step_stream(w, wrow, rb, lane, s, cur, acc);
+                    if (s + 1u < nsb) barrier();
+                }
+            } else {
+                [[dont_unroll]] for (uint s = 0u; s < nsb; s++) {
+                    load_sb(xq2, xd, tid, s, c8, c32, 0u);
+                    barrier();
+                    if (live) sb_step_stream(w, wrow, rb, lane, s, 0u, acc);
+                    if (s + 1u < nsb) barrier();
+                }
+            }
+        }
+    } else if (SPLIT == 1) {
         // Four super-blocks per iteration so their loads overlap (kernels.cu: unroll 4); the sums keep their order.
         uint s = 0;
         if (NT <= 4) {
@@ -64,9 +132,11 @@ void main() {
     uint ys = sec ? p.rows2 : p.ys;
     float sc = sec ? p.sc2 : p.sc1;
     if (SPLIT == 1) {
-        [[unroll]] for (uint t = 0; t < NT; t++) {
-            float a = warp_sum(acc[t]);
-            if (lane == 0) y.v[t * ys + lr] = a * sc;
+        if (live) {
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                float a = warp_sum(acc[t]);
+                if (lane == 0) y.v[t * ys + lr] = a * sc;
+            }
         }
     } else {
         [[unroll]] for (uint t = 0; t < NT; t++) {

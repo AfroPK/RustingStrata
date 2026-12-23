@@ -27,12 +27,15 @@ use anyhow::{Context, Result, ensure};
 pub const PREFILL_CHUNK: usize = 256;
 /// Most tokens one verify forward carries (DFlash block: anchor + up to 15 drafts).
 pub const VERIFY_MAX: usize = 16;
-/// Rows a windowed K/V keeps past the window, so a verify block and its compaction always fit.
-const SWA_SLACK: usize = VERIFY_MAX + 16;
+/// Rows a windowed K/V keeps past the window, so a full prefill chunk or verify block and its compaction always fit.
+const SWA_SLACK: usize = PREFILL_CHUNK + VERIFY_MAX + 16;
 /// Windowed layers drop rows in multiples of this, keeping every row's position mod 128 intact.
 const DROP_STEP: usize = 128;
 /// Global K/V rows allocated at the start; grows (doubling) as the context fills.
 const KV_START: usize = 8192;
+/// Rows of the device-resident DFlash capture buffers (one per captured layer): a prefill chunk plus a verify block
+/// and the decode steps a paused drafter lets pile up before its next commit.
+pub const CAP_ROWS: usize = PREFILL_CHUNK + 2 * VERIFY_MAX;
 
 /// One layer's weights and norms, resident on the device.
 struct DLayer {
@@ -66,7 +69,9 @@ struct Scratch {
     fu: Buf,
     fd: Buf,
     post: Buf,
+    xq: Buf,
     logits: Buf,
+    amax: Buf,
 }
 
 pub struct MuseDevice {
@@ -84,8 +89,6 @@ pub struct MuseDevice {
     post_eps: f32,
     rope_base: f32,
     window: usize,
-    softcap: f32,
-    logit_scale: f32,
     swa: Vec<bool>,
     rope: Vec<bool>,
     layers: Vec<DLayer>,
@@ -108,6 +111,14 @@ pub struct MuseDevice {
     pub pos: usize,
     /// Verify batches of this many tokens and up go through `gemm_dense` instead of `gemvn`.
     mv_gemm_from: usize,
+    /// DFlash capture kept on the device: captured layer k's hidden rows go to `capt[k]` (`CAP_ROWS` rows of n) from
+    /// row `cap_rows` on, so the drafter's commit reads them in place instead of a download and re-upload.
+    cap_gpu: bool,
+    capt: Vec<Buf>,
+    /// Captured rows not yet committed by the drafter (rolled back with `set_pos`).
+    cap_rows: std::cell::Cell<usize>,
+    /// Positions whose captured rows were dropped because nobody committed them before the buffer filled.
+    cap_skip: std::cell::Cell<usize>,
 }
 
 fn vec_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
@@ -209,7 +220,9 @@ impl MuseDevice {
             fu: gpu.zeros::<f32>(t * n_ff)?,
             fd: gpu.zeros::<f32>(t * n)?,
             post: gpu.zeros::<f32>(t * n)?,
+            xq: gpu.zeros::<u8>(VERIFY_MAX * (n_ff.max(n).max(nh * hd)) * 9 / 8 + 4096)?,
             logits: gpu.zeros::<f32>(VERIFY_MAX * n_vocab)?,
+            amax: gpu.zeros::<i32>(VERIFY_MAX)?,
         };
         if std::env::var_os("STRATA_MUSE_DEBUG").is_some() {
             eprintln!("muse dbg: device open {:.0} ms, weights+scratch upload {:.0} ms", t_open.as_secs_f64()*1e3, t_new.elapsed().as_secs_f64()*1e3);
@@ -232,8 +245,6 @@ impl MuseDevice {
             post_eps: cfg.post_eps,
             rope_base: cfg.rope_base,
             window: cfg.window,
-            softcap: cfg.softcap,
-            logit_scale: cfg.logit_scale,
             swa: cfg.swa.clone(),
             rope: cfg.rope.clone(),
             out_norm,
@@ -252,18 +263,67 @@ impl MuseDevice {
             sc,
             pos: 0,
             mv_gemm_from: std::env::var("STRATA_MUSE_MV_GEMM").ok().and_then(|v| v.parse().ok()).unwrap_or(VERIFY_MAX + 1),
+            cap_gpu: false,
+            capt: Vec::new(),
+            cap_rows: std::cell::Cell::new(0),
+            cap_skip: std::cell::Cell::new(0),
         })
     }
 
     pub fn reset(&mut self) {
         self.pos = 0;
         self.swa_base = 0;
+        self.cap_rows.set(0);
+        self.cap_skip.set(0);
     }
 
-    /// Roll the position back to `pos` (a verify block that accepted fewer tokens than it carried).
-    pub fn set_pos(&mut self, pos: usize) { self.pos = pos; }
+    /// Roll the position back to `pos` (a verify block that accepted fewer tokens than it carried). The captured rows
+    /// of the rejected tail go too.
+    pub fn set_pos(&mut self, pos: usize) {
+        if self.cap_gpu && pos < self.pos {
+            let back = self.pos - pos;
+            self.cap_rows.set(self.cap_rows.get().saturating_sub(back));
+        }
+        self.pos = pos;
+    }
 
     pub fn backend(&self) -> &dyn Backend { self.g.as_ref() }
+
+    /// Keep captured layers on the device (`capt`) instead of returning them from `forward`.
+    pub fn set_capture_gpu(&mut self, on: bool) {
+        self.cap_gpu = on;
+        self.cap_rows.set(0);
+        self.cap_skip.set(0);
+    }
+
+    pub fn capture_on_gpu(&self) -> bool { self.cap_gpu }
+
+    /// Captured layer `k`'s rows (`CAP_ROWS` x n floats; the first `take_capture().1` rows are pending).
+    pub fn capture_buf(&self, k: usize) -> Option<&Buf> { self.capt.get(k) }
+
+    /// Hand the pending captured rows to the drafter: (positions skipped before them, rows), and mark them taken.
+    /// The rows stay valid until the next forward writes the buffer again.
+    pub fn take_capture(&self) -> (usize, usize) {
+        (self.cap_skip.replace(0), self.cap_rows.replace(0))
+    }
+
+    /// Drop the pending captured rows (decode without a drafter).
+    pub fn drop_capture(&self) {
+        self.cap_rows.set(0);
+        self.cap_skip.set(0);
+    }
+
+    /// The target's output projection, for the drafter's candidate logits.
+    pub fn out_w(&self) -> &GpuTensor { &self.out_w }
+
+    /// Logit scratch of `VERIFY_MAX * n_vocab` floats. The drafter borrows it between forwards (its rows are read
+    /// back before the next verify writes them).
+    pub fn logits_buf(&self) -> &Buf { &self.sc.logits }
+
+    pub fn n_vocab(&self) -> usize { self.n_vocab }
+
+    /// Most positions the context may hold (`--ctx`).
+    pub fn ctx_max(&self) -> usize { self.kv_max }
 
     fn scratch(slot: &std::cell::RefCell<(Buf, usize)>, g: &dyn Backend, n: usize) -> Result<()> {
         let mut s = slot.borrow_mut();
@@ -391,10 +451,9 @@ impl MuseDevice {
         }
     }
 
-    /// One forward of `nt` tokens whose normed embeddings are `x_host` (nt * n floats), appending rows at `self.pos`.
-    /// Returns the raw (unscaled, unsoftcapped) logits of `logit_rows` and the `capture` layers' hidden states
-    /// (one `nt * n` vector per captured layer, in `capture` order).
-    pub fn forward(&mut self, x_host: &[f32], nt: usize, logit_rows: &[usize], capture: &[usize]) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+    /// Run the 52 transformer layers and final output projection for `nt` tokens, leaving raw logits in `sc.logits`
+    /// (`logit_rows.len() * n_vocab` floats) and captured layer hidden states in `fbuf`.
+    fn forward_body(&mut self, x_host: &[f32], nt: usize, logit_rows: &[usize], capture: &[usize]) -> Result<Vec<Buf>> {
         ensure!(nt >= 1 && nt <= PREFILL_CHUNK, "muse: forward of {nt} tokens");
         ensure!(x_host.len() == nt * self.n, "muse: embedding has {} values, expected {}", x_host.len(), nt * self.n);
         self.prepare(nt)?;
@@ -404,79 +463,177 @@ impl MuseDevice {
         let (n, nh, nkv, hd, n_ff, kvw, qw) = (self.n, self.nh, self.nkv, self.hd, self.n_ff, self.kvw(), self.qw());
         let scale = 1.0 / (hd as f32).sqrt();
         let gq_min = att_gqa_min();
-        let mut feats: Vec<Vec<f32>> = Vec::with_capacity(capture.len());
+        let use_q = nt < self.mv_gemm_from && nt <= VERIFY_MAX;
+        let xq = sc.xq.addr();
         let mut fbuf: Vec<Buf> = Vec::new();
+        let mut res = 0u64;
+        // Device capture: rows go after the pending ones; a full buffer drops what nobody committed.
+        let cap_gpu = self.cap_gpu && !capture.is_empty();
+        if cap_gpu {
+            while self.capt.len() < capture.len() { self.capt.push(self.g.zeros::<f32>(CAP_ROWS * n)?); }
+            if self.cap_rows.get() + nt > CAP_ROWS {
+                self.cap_skip.set(self.cap_skip.get() + self.cap_rows.replace(0));
+            }
+        }
+        let cap_off = self.cap_rows.get() * n * 4;
+        let sc = &self.sc;
 
         for il in 0..self.layers.len() {
             let l = &self.layers[il];
             let swa = self.swa[il];
+            // K/V rows and attention use the (compacted) row index; RoPE needs the absolute position, or rows rotated
+            // before a compaction would sit at the wrong relative distance from later queries.
             let step = if swa { self.step_s.addr() } else { self.step_g.addr() };
             let win = if swa { self.window } else { 0 };
 
-            self.g.rms_norm(sc.x.addr(), n, l.attn_norm.addr(), sc.xn.addr(), n, n, nt, self.eps)?;
-            // One quantized copy of xn serves all four projections (SAME_X): the quantize is ~0.4 ms a call.
-            self.mv(&l.wq, sc.xn.addr(), n, sc.q.addr(), qw, nt, false)?;
-            self.mv(&l.wk, sc.xn.addr(), n, sc.k.addr(), kvw, nt, true)?;
-            self.mv(&l.wv, sc.xn.addr(), n, sc.v.addr(), kvw, nt, true)?;
-            self.mv(&l.wgate, sc.xn.addr(), n, sc.gate.addr(), qw, nt, true)?;
+            // Fuse prior layer residual add + attn_norm (+ quant_xq on decode/verify).
+            self.g.rms_norm_q(sc.x.addr(), n, l.attn_norm.addr(), sc.xn.addr(), n, n, nt, self.eps, if use_q { xq } else { 0 }, res)?;
+
+            if use_q {
+                self.g.batch(&mut || {
+                    self.g.gemvq(&l.wq, sc.xn.addr(), n, xq, sc.q.addr(), qw, nt)?;
+                    self.g.gemvq2(&l.wk, &l.wv, sc.xn.addr(), n, xq, sc.k.addr(), sc.v.addr(), nt)?;
+                    self.g.gemvq(&l.wgate, sc.xn.addr(), n, xq, sc.gate.addr(), qw, nt)
+                })?;
+            } else {
+                // One quantized copy of xn serves all four projections (SAME_X).
+                self.mv(&l.wq, sc.xn.addr(), n, sc.q.addr(), qw, nt, false)?;
+                self.mv(&l.wk, sc.xn.addr(), n, sc.k.addr(), kvw, nt, true)?;
+                self.mv(&l.wv, sc.xn.addr(), n, sc.v.addr(), kvw, nt, true)?;
+                self.mv(&l.wgate, sc.xn.addr(), n, sc.gate.addr(), qw, nt, true)?;
+            }
 
             // Per-head QK RMS norm, then NORM RoPE on the sliding-window layers only (global layers are NoPE).
-            self.g.rms_norm(sc.q.addr(), hd, l.q_norm.addr(), sc.q.addr(), hd, hd, nt * nh, self.eps)?;
-            self.g.rms_norm(sc.k.addr(), hd, l.k_norm.addr(), sc.k.addr(), hd, hd, nt * nkv, self.eps)?;
+            self.g.batch(&mut || {
+                self.g.rms_norm(sc.q.addr(), hd, l.q_norm.addr(), sc.q.addr(), hd, hd, nt * nh, self.eps)?;
+                self.g.rms_norm(sc.k.addr(), hd, l.k_norm.addr(), sc.k.addr(), hd, hd, nt * nkv, self.eps)
+            })?;
             if self.rope[il] {
-                self.g.rope_pair(sc.q.addr(), hd, nt * nh, nh, hd, step, self.rope_base)?;
-                self.g.rope_pair(sc.k.addr(), hd, nt * nkv, nkv, hd, step, self.rope_base)?;
+                let pos = self.step_g.addr();
+                self.g.batch(&mut || {
+                    self.g.rope_pair(sc.q.addr(), hd, nt * nh, nh, hd, pos, self.rope_base)?;
+                    self.g.rope_pair(sc.k.addr(), hd, nt * nkv, nkv, hd, pos, self.rope_base)
+                })?;
             }
             self.g.kv_store(sc.k.addr(), sc.v.addr(), self.kc[il].addr(), self.vc[il].addr(), kvw, nt, step, hd)?;
-            if nt == 1 {
+            if nt <= VERIFY_MAX {
                 self.g.attn_decode_q(sc.q.addr(), self.kc[il].addr(), self.vc[il].addr(), 0, sc.att.addr(), sc.attp.addr(),
-                    step, nh, nkv, hd, scale, gq_min, 1, 0, 0, 0, 0, win)?;
+                    step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, 0, win)?;
             } else {
                 self.g.attn_prefill_m(sc.q.addr(), self.kc[il].addr(), self.vc[il].addr(), 0, sc.att.addr(), step, nt,
                     nh, nkv, hd, scale, 0, 0, 0, win)?;
             }
             self.g.sigmoid_mul(sc.att.addr(), sc.gate.addr(), nt * qw)?;
-            self.mv(&l.wo, sc.att.addr(), qw, sc.post.addr(), n, nt, false)?;
+            if use_q {
+                self.g.quant_xq(sc.att.addr(), qw, qw, nt, xq)?;
+                self.g.gemvq(&l.wo, sc.att.addr(), qw, xq, sc.post.addr(), n, nt)?;
+            } else {
+                self.mv(&l.wo, sc.att.addr(), qw, sc.post.addr(), n, nt, false)?;
+            }
             self.g.rms_norm(sc.post.addr(), n, l.post_attn_norm.addr(), sc.post.addr(), n, n, nt, self.post_eps)?;
-            self.g.add(sc.x.addr(), sc.post.addr(), nt * n)?;
+            // Fuse residual add (sc.x += sc.post) + ffn_norm (+ quant_xq on decode/verify).
+            self.g.rms_norm_q(sc.x.addr(), n, l.ffn_norm.addr(), sc.xn.addr(), n, n, nt, self.eps, if use_q { xq } else { 0 }, sc.post.addr())?;
 
-            self.g.rms_norm(sc.x.addr(), n, l.ffn_norm.addr(), sc.xn.addr(), n, n, nt, self.eps)?;
-            self.mv(&l.fg, sc.xn.addr(), n, sc.fg.addr(), n_ff, nt, false)?;
-            self.mv(&l.fu, sc.xn.addr(), n, sc.fu.addr(), n_ff, nt, true)?;
-            self.g.swiglu(sc.fg.addr(), sc.fu.addr(), nt * n_ff)?;
-            self.mv(&l.fd, sc.fg.addr(), n_ff, sc.fd.addr(), n, nt, false)?;
+            if use_q {
+                self.g.batch(&mut || self.g.gemvq2(&l.fg, &l.fu, sc.xn.addr(), n, xq, sc.fg.addr(), sc.fu.addr(), nt))?;
+                let dq = if l.fd.ty.float_x() {
+                    self.g.swiglu(sc.fg.addr(), sc.fu.addr(), nt * n_ff)?;
+                    0
+                } else {
+                    self.g.swiglu_q(sc.fg.addr(), sc.fu.addr(), n_ff, nt, xq)?
+                };
+                self.g.gemvq(&l.fd, sc.fg.addr(), n_ff, dq, sc.fd.addr(), n, nt)?;
+            } else {
+                self.mv(&l.fg, sc.xn.addr(), n, sc.fg.addr(), n_ff, nt, false)?;
+                self.mv(&l.fu, sc.xn.addr(), n, sc.fu.addr(), n_ff, nt, true)?;
+                self.g.swiglu(sc.fg.addr(), sc.fu.addr(), nt * n_ff)?;
+                self.mv(&l.fd, sc.fg.addr(), n_ff, sc.fd.addr(), n, nt, false)?;
+            }
             self.g.rms_norm(sc.fd.addr(), n, l.post_ffw_norm.addr(), sc.post.addr(), n, n, nt, self.post_eps)?;
-            self.g.add(sc.x.addr(), sc.post.addr(), nt * n)?;
 
             if let Some(k) = capture.iter().position(|&c| c == il) {
-                // Park the layer's rows in their own buffer; every capture is read back after the last layer.
-                while fbuf.len() <= k { fbuf.push(self.g.zeros::<f32>(PREFILL_CHUNK * n)?); }
-                self.g.dtod(&sc.x, 0, &fbuf[k], 0, nt * n * 4)?;
+                self.g.add(sc.x.addr(), sc.post.addr(), nt * n)?;
+                res = 0;
+                if cap_gpu {
+                    // Stays on the device for the drafter's commit.
+                    self.g.dtod(&sc.x, 0, &self.capt[k], cap_off, nt * n * 4)?;
+                } else {
+                    // Park the layer's rows in their own buffer; every capture is read back after the last layer.
+                    while fbuf.len() <= k { fbuf.push(self.g.zeros::<f32>(PREFILL_CHUNK * n)?); }
+                    self.g.dtod(&sc.x, 0, &fbuf[k], 0, nt * n * 4)?;
+                }
+            } else {
+                res = sc.post.addr();
             }
         }
         self.pos += nt;
+        if cap_gpu { self.cap_rows.set(self.cap_rows.get() + nt); }
 
-        // Logits: norm the wanted rows, project them together, then one readback.
+        if !logit_rows.is_empty() {
+            let nrows = logit_rows.len();
+            let contiguous = logit_rows.iter().enumerate().all(|(i, &r)| r == logit_rows[0] + i);
+            let out_q = nrows <= VERIFY_MAX && !self.out_w.ty.float_x();
+            if contiguous {
+                let byte_off = 4 * (logit_rows[0] * n) as u64;
+                let r_ptr = if res != 0 { res + byte_off } else { 0 };
+                self.g.rms_norm_q(sc.x.addr() + byte_off, n, self.out_norm.addr(), sc.xn.addr(), n, n, nrows, self.eps, if out_q { xq } else { 0 }, r_ptr)?;
+            } else {
+                if res != 0 { self.g.add(sc.x.addr(), res, nt * n)?; }
+                for (i, &r) in logit_rows.iter().enumerate() {
+                    self.g.rms_norm(sc.x.addr() + 4 * (r * n) as u64, n, self.out_norm.addr(), sc.xn.addr() + 4 * (i * n) as u64,
+                        n, n, 1, self.eps)?;
+                }
+                if out_q { self.g.quant_xq(sc.xn.addr(), n, n, nrows, xq)?; }
+            }
+            if out_q {
+                self.g.gemvq(&self.out_w, sc.xn.addr(), n, xq, sc.logits.addr(), self.n_vocab, nrows)?;
+            } else if nrows == 1 {
+                self.g.gemv(&self.out_w, sc.xn.addr(), sc.logits.addr())?;
+            } else {
+                self.g.gemvn(&self.out_w, sc.xn.addr(), n, sc.logits.addr(), self.n_vocab, nrows)?;
+            }
+        }
+        Ok(fbuf)
+    }
+
+    /// One forward of `nt` tokens whose normed embeddings are `x_host` (nt * n floats), appending rows at `self.pos`.
+    /// Returns the raw (unscaled, unsoftcapped) logits of `logit_rows` and the `capture` layers' hidden states
+    /// (one `nt * n` vector per captured layer, in `capture` order).
+    pub fn forward(&mut self, x_host: &[f32], nt: usize, logit_rows: &[usize], capture: &[usize]) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+        let fbuf = self.forward_body(x_host, nt, logit_rows, capture)?;
+        let n = self.n;
         let mut out = Vec::with_capacity(logit_rows.len());
         if !logit_rows.is_empty() {
             let nrows = logit_rows.len();
-            for (i, &r) in logit_rows.iter().enumerate() {
-                self.g.rms_norm(sc.x.addr() + 4 * (r * n) as u64, n, self.out_norm.addr(), sc.post.addr() + 4 * (i * n) as u64,
-                    n, n, 1, self.eps)?;
-            }
-            if nrows == 1 {
-                self.g.gemv(&self.out_w, sc.post.addr(), sc.logits.addr())?;
-            } else {
-                self.g.gemvn(&self.out_w, sc.post.addr(), n, sc.logits.addr(), self.n_vocab, nrows)?;
-            }
-            let flat = self.g.get::<f32>(&sc.logits, 0, nrows * self.n_vocab)?;
+            let flat = self.g.get::<f32>(&self.sc.logits, 0, nrows * self.n_vocab)?;
             for i in 0..nrows { out.push(flat[i * self.n_vocab..(i + 1) * self.n_vocab].to_vec()); }
         }
+        let mut feats = Vec::with_capacity(capture.len());
         if !fbuf.is_empty() {
             self.g.sync()?;
             for b in fbuf.iter().take(capture.len()) { feats.push(self.g.get::<f32>(b, 0, nt * n)?); }
         }
         Ok((out, feats))
+    }
+
+    /// Greedy forward: runs GPU `argmax_rows` on raw logits (softcap * tanh is strictly monotonic) and reads back only
+    /// `logit_rows.len()` token IDs instead of megabytes of float logits.
+    pub fn forward_argmax(&mut self, x_host: &[f32], nt: usize, logit_rows: &[usize], capture: &[usize]) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        let fbuf = self.forward_body(x_host, nt, logit_rows, capture)?;
+        let n = self.n;
+        let mut ids = Vec::with_capacity(logit_rows.len());
+        if !logit_rows.is_empty() {
+            let nrows = logit_rows.len();
+            self.g.argmax_rows(self.sc.logits.addr(), self.n_vocab, nrows, self.sc.amax.addr())?;
+            let raw = self.g.get::<i32>(&self.sc.amax, 0, nrows)?;
+            for x in raw { ids.push(x as u32); }
+        }
+        let mut feats = Vec::with_capacity(capture.len());
+        if !fbuf.is_empty() {
+            self.g.sync()?;
+            for b in fbuf.iter().take(capture.len()) { feats.push(self.g.get::<f32>(b, 0, nt * n)?); }
+        }
+        Ok((ids, feats))
     }
 }
 
