@@ -2,6 +2,7 @@
 //! QK-norm, NORM RoPE on the local layers only, post-norms, logit scaling and tanh softcap.
 //! Separate CPU/CUDA-matvec forward (mirrors llama.cpp `muse-glimmer.cpp`), ViT-G/14 perception encoder for images
 //! (`muse-glimmer-1.5` projector) and the bundled DFlash2 drafter (`--draft-model`).
+pub mod device;
 pub mod dflash;
 pub mod forward;
 
@@ -546,7 +547,8 @@ fn decode_tokens(
     if lim.is_some() { df = None; }
     let fixed = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
     let max_block = df.as_ref().map_or(2, |d| d.block_size.max(2));
-    let mut block = fixed.unwrap_or(4).clamp(2, max_block);
+    let start_block = std::env::var("STRATA_MUSE_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
+    let mut block = fixed.or(start_block).unwrap_or(4).clamp(2, max_block);
     let mut pause = 0;
     let has_drafter = df.is_some() && spec_on;
     if !has_drafter { m.take_pending_feats(); }
@@ -571,11 +573,16 @@ fn decode_tokens(
             pause -= 1;
         } else if let Some(dflash) = df.as_deref_mut() && spec_on && rem >= 2 {
             let feats = m.take_pending_feats();
-            dflash.commit_ctx(&feats);
+            let dbg = std::env::var_os("STRATA_MUSE_DEBUG").is_some();
+            let t0 = std::time::Instant::now();
+            dflash.commit_ctx(&feats, m.device());
+            let t1 = std::time::Instant::now();
             let k_eff = rem.min(block - 1);
             let draft = dflash.draft_block(next, m, k_eff);
+            let t2 = std::time::Instant::now();
             if !draft.is_empty() {
                 let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
+                if dbg { eprintln!("muse dbg: commit_ctx {:.1} ms, draft_block({k_eff}->{}) {:.1} ms, verify({}) {:.1} ms, accepted {}", (t1-t0).as_secs_f64()*1e3, draft.len(), (t2-t1).as_secs_f64()*1e3, draft.len()+1, t2.elapsed().as_secs_f64()*1e3, accepted.len()); }
                 if fixed.is_none() && draft.len() == block - 1 {
                     (block, pause) = next_block(block, accepted.len(), max_block);
                 }
@@ -615,7 +622,7 @@ pub fn generate(
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = forward::MuseModel::new(g)?;
-    let mut df = draft_model.map(dflash::MuseDFlash::open).transpose()?;
+    let mut df = draft_model.map(|p| dflash::MuseDFlash::open(p, m.device_backend())).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
     let max_ctx = m.cfg.n_ctx;
     let imgs = images.unwrap_or((&[], &[]));
@@ -623,7 +630,7 @@ pub fn generate(
     let seq = prompt_seq(&tok, &text, (!imgs.0.is_empty()).then_some(imgs))?;
     ensure!(!seq.is_empty() && seq.len() < max_ctx, "{}", crate::serve::too_long(seq.len(), max_ctx));
     let logits = m.prefill_seq_with(&seq, |m| {
-        if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
+        if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
     });
     let mut drafts = (0, 0);
     let mut no_lim = None;
@@ -643,7 +650,7 @@ pub fn chat(
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = forward::MuseModel::new(g)?;
-    let mut df = draft_model.map(dflash::MuseDFlash::open).transpose()?;
+    let mut df = draft_model.map(|p| dflash::MuseDFlash::open(p, m.device_backend())).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
     let max_ctx = m.cfg.n_ctx;
     let effort = effort_for(Some(think), None);
@@ -680,7 +687,7 @@ pub fn chat(
             0
         };
         let logits = m.prefill_seq_with(&seq[keep..], |m| {
-            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
+            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
         });
         let mut drafts = (0, 0);
         let mut no_lim = None;
@@ -707,7 +714,7 @@ pub fn serve<'a>(
     use serde_json::json;
     gpu_defaults();
     let mut m = forward::MuseModel::new(g)?;
-    let mut df = draft_model.as_deref().map(dflash::MuseDFlash::open).transpose()?;
+    let mut df = draft_model.as_deref().map(|p| dflash::MuseDFlash::open(p, m.device_backend())).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); if let Some(d) = df.as_mut() { d.reset(); } })?;
     let projector = mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
@@ -745,7 +752,7 @@ pub fn serve<'a>(
         let keep_seq = if has_images { 0 } else { keep };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = crate::serve::alive(c, q.stream, || m.prefill_seq_with(&seq[keep_seq..], |m| {
-            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
+            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
         }));
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());

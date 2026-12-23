@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "common.glsl"
+// NORM (pairwise) RoPE in place: every head of `per` values rotates its adjacent pairs (2i, 2i + 1) by the angle
+// pos * base^(-2i / per), as Muse-Glimmer's sliding-window layers do (llama.cpp rope_norm). One workgroup = one token
+// of `heads` heads each `stride` floats apart; token t sits at position step[0] + t.
+layout(push_constant) uniform P { F32 x; I32 step; TS_T ts; uint stride; uint per; uint heads; } p;
+void main() {
+    uint t = gl_WorkGroupID.x;
+    POS_T pos = POS_T(p.step.v[0] + int(t));
+    for (uint i = gl_LocalInvocationID.x; i < p.per / 2u; i += 64u) {
+        float sn, cs;
+        rope_cs(pos, p.ts, i, sn, cs);
+        for (uint h = 0; h < p.heads; h++) {
+            uint o = (t * p.heads + h) * p.stride + 2u * i;
+            float a = p.x.v[o], b = p.x.v[o + 1u];
+            p.x.v[o] = a * cs - b * sn;
+            p.x.v[o + 1u] = a * sn + b * cs;
+        }
+    }
+}

@@ -960,6 +960,12 @@ pub trait Backend: Send {
     fn sigmoid_mul(&self, _x: u64, _gate: u64, _n: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: MiniCPM5 attention gate is not implemented", self.name())
     }
+    /// NORM (pairwise) RoPE in place, as Muse-Glimmer's sliding-window layers use: every head of `per` values rotates
+    /// its adjacent pairs (2i, 2i + 1) by `pos * base^(-2i / per)`. `rows` heads in all, `per_tok` per token; token t
+    /// sits at position step[0] + t.
+    fn rope_pair(&self, _x: u64, _stride: usize, _rows: usize, _per_tok: usize, _per: usize, _step: u64, _base: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NORM RoPE is not implemented", self.name())
+    }
     /// Decode routing: `router_topk`, the expert cache lookup (slots[j] = table[ids[j]], -1 = not resident; wh[j] =
     /// wts[j] on a hit, else 0), then the routing and (on a miss) `h` (rows of nh) written to the layer mailbox at
     /// `mb` and its request flag raised. `mb` = 0 skips every mailbox store where `moe_mailbox_optional` holds. `pid`

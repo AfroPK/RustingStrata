@@ -1,7 +1,9 @@
 //! DFlash2 parallel block-diffusion drafter for Muse Glimmer 1.5 (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`).
 //! Uses `GroupedDynamicCausalConv` (prepare/finish), sliding-window bidirectional block attention with
 //! QK-RMSNorm + NeoX RoPE, SwiGLU FFN, and low-rank `CandidateSelector` (`top_k = 16`).
+use super::device::{MuseDevice, upload_mat};
 use super::forward::MuseModel;
+use crate::backend::{Backend, GpuTensor};
 use crate::deepseek::mat::{Mat, matvec_rows, vec_f32};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
@@ -10,31 +12,56 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::path::Path;
 
+/// A drafter matrix: the host view, plus its device copy when a GPU forward is active.
+struct Dw<'a> {
+    m: Mat<'a>,
+    g: Option<GpuTensor>,
+}
+
+impl<'a> Dw<'a> {
+    fn load(g: &'a Gguf, name: &str, dev: Option<&dyn Backend>) -> Result<Self> {
+        let m = Mat::load_host(g, name)?;
+        let gpu = match dev {
+            Some(b) => Some(upload_mat(g, name, b)?),
+            None => None,
+        };
+        Ok(Dw { m, g: gpu })
+    }
+
+    /// Rows of `W x`, on the device when it holds the matrix.
+    fn mv(&self, dev: Option<&MuseDevice>, xs: &[&[f32]]) -> Vec<f32> {
+        match (dev, &self.g) {
+            (Some(d), Some(t)) => d.mv_rows(t, xs).unwrap_or_else(|e| { crate::say!("dflash: device matvec failed ({e:#}); using the host"); matvec_rows(&self.m, xs) }),
+            _ => matvec_rows(&self.m, xs),
+        }
+    }
+}
+
 struct DfConv<'a> {
     base: Vec<f32>, // [2, K, H]
-    proj: Mat<'a>,  // [H, 2*K*G]
+    proj: Dw<'a>,   // [H, 2*K*G]
 }
 
 struct DfLayer<'a> {
     attn_norm: Vec<f32>,
     attn_conv: Option<DfConv<'a>>,
-    wq: Mat<'a>,
-    wk: Mat<'a>,
-    wv: Mat<'a>,
+    wq: Dw<'a>,
+    wk: Dw<'a>,
+    wv: Dw<'a>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
-    wo: Mat<'a>,
+    wo: Dw<'a>,
     ffn_norm: Vec<f32>,
     ffn_conv: Option<DfConv<'a>>,
-    gate: Mat<'a>,
-    up: Mat<'a>,
-    down: Mat<'a>,
+    gate: Dw<'a>,
+    up: Dw<'a>,
+    down: Dw<'a>,
 }
 
 struct Selector<'a> {
-    hidden: Mat<'a>,      // [H, rank]
-    pred: Mat<'a>,        // [rank, vocab]
-    succ: Mat<'a>,        // [rank, vocab]
+    hidden: Dw<'a>,       // [H, rank]
+    pred: Dw<'a>,         // [rank, vocab]
+    succ: Dw<'a>,         // [rank, vocab]
     rank: usize,
     top_k: usize,
 }
@@ -54,7 +81,7 @@ pub struct MuseDFlash<'a> {
     swa_window: usize,
     /// Per-layer sliding-window flag (`dflash.attention.sliding_window_pattern`).
     swa: Vec<bool>,
-    fc: Mat<'a>,
+    fc: Dw<'a>,
     enc_norm: Vec<f32>,
     out_norm: Vec<f32>,
     layers: Vec<DfLayer<'a>>,
@@ -113,18 +140,22 @@ fn dflash2_conv(x: &[f32], dyn_w: &[f32], base: &[f32], h: usize, gs: usize, k: 
 
 impl MuseDFlash<'static> {
     /// Open a drafter GGUF and keep its mmap alive inside the drafter.
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, dev: Option<&dyn Backend>) -> Result<Self> {
+        let t_open = std::time::Instant::now();
         let g = Box::new(Gguf::open(path)?);
+        if std::env::var_os("STRATA_MUSE_DEBUG").is_some() { eprintln!("muse dbg: dflash Gguf::open {:.0} ms", t_open.elapsed().as_secs_f64()*1e3); }
         // SAFETY: `_gguf` owns the box and is declared last; the matrices only borrow its mmap while it lives.
         let gref: &'static Gguf = unsafe { &*(&*g as *const Gguf) };
-        let mut df = Self::load(gref)?;
+        let t_load = std::time::Instant::now();
+        let mut df = Self::load(gref, dev)?;
+        if std::env::var_os("STRATA_MUSE_DEBUG").is_some() { eprintln!("muse dbg: dflash load+upload {:.0} ms", t_load.elapsed().as_secs_f64()*1e3); }
         df._gguf = Some(g);
         Ok(df)
     }
 }
 
 impl<'a> MuseDFlash<'a> {
-    pub fn load(g: &'a Gguf) -> Result<Self> {
+    pub fn load(g: &'a Gguf, dev: Option<&dyn Backend>) -> Result<Self> {
         let u = |k: &str, def: usize| -> usize { g.get(k).ok().and_then(|v| v.as_u64()).map_or(def, |v| v as usize) };
         let f = |k: &str, def: f32| -> f32 { g.get(k).ok().and_then(|v| v.as_f32()).unwrap_or(def) };
 
@@ -165,8 +196,7 @@ impl<'a> MuseDFlash<'a> {
             .filter(|v: &Vec<usize>| !v.is_empty())
             .unwrap_or_else(|| vec![1, 6, 11, 16, 21]);
 
-        let hm = |name: &str| Mat::load(g, name);
-        let hh = |name: &str| Mat::load_host(g, name);
+        let hm = |name: &str| Dw::load(g, name, dev);
         let fc = hm("fc.weight")?;
         let enc_norm = vec_f32(g, "enc.output_norm.weight")?;
         let out_norm = vec_f32(g, "output_norm.weight")?;
@@ -211,8 +241,8 @@ impl<'a> MuseDFlash<'a> {
         let selector = if selector_rank > 0 && g.tensors.contains_key("selector_hidden.weight") {
             Some(Selector {
                 hidden: hm("selector_hidden.weight").context("selector_hidden.weight")?,
-                pred: hh("selector_predecessor.weight").context("selector_predecessor.weight")?,
-                succ: hh("selector_successor.weight").context("selector_successor.weight")?,
+                pred: hm("selector_predecessor.weight").context("selector_predecessor.weight")?,
+                succ: hm("selector_successor.weight").context("selector_successor.weight")?,
                 rank: selector_rank,
                 top_k: selector_top_k,
             })
@@ -255,16 +285,16 @@ impl<'a> MuseDFlash<'a> {
     }
 
     /// Project newly accepted target hidden features into each drafter layer's K/V context cache.
-    pub fn commit_ctx(&mut self, feats: &[Vec<f32>]) {
+    pub fn commit_ctx(&mut self, feats: &[Vec<f32>], dev: Option<&MuseDevice>) {
         const CHUNK: usize = 256;
-        for chunk in feats.chunks(CHUNK) { self.commit_ctx_chunk(chunk); }
+        for chunk in feats.chunks(CHUNK) { self.commit_ctx_chunk(chunk, dev); }
     }
 
-    fn commit_ctx_chunk(&mut self, feats: &[Vec<f32>]) {
+    fn commit_ctx_chunk(&mut self, feats: &[Vec<f32>], dev: Option<&MuseDevice>) {
         if feats.is_empty() { return; }
         let nt = feats.len();
         let frefs: Vec<&[f32]> = feats.iter().map(Vec::as_slice).collect();
-        let fc_out = matvec_rows(&self.fc, &frefs);
+        let fc_out = self.fc.mv(dev, &frefs);
         let mut h = vec![0.0f32; nt * self.n_embd];
         for t in 0..nt {
             rms_norm_w(
@@ -278,8 +308,8 @@ impl<'a> MuseDFlash<'a> {
         let kv_dim = self.n_head_kv * self.head_dim;
         let hd = self.head_dim;
         for (il, dl) in self.layers.iter().enumerate() {
-            let mut ks = matvec_rows(&dl.wk, &hrefs);
-            let vs = matvec_rows(&dl.wv, &hrefs);
+            let mut ks = dl.wk.mv(dev, &hrefs);
+            let vs = dl.wv.mv(dev, &hrefs);
             let mut kn = vec![0.0f32; hd];
             for t in 0..nt {
                 let row = &mut ks[t * kv_dim..(t + 1) * kv_dim];
@@ -316,6 +346,7 @@ impl<'a> MuseDFlash<'a> {
     pub fn draft_block(&mut self, anchor: u32, target: &MuseModel, k_eff: usize) -> Vec<u32> {
         let k_eff = k_eff.min(self.block_size.saturating_sub(1));
         if k_eff == 0 { return Vec::new(); }
+        let dev = target.device();
         let b_len = k_eff + 1;
         let (ne, nh, nkv, hd, eps) = (self.n_embd, self.n_head, self.n_head_kv, self.head_dim, self.eps);
         let kv_dim = nkv * hd;
@@ -340,7 +371,7 @@ impl<'a> MuseDFlash<'a> {
             }
             let (q_in, attn_dyn) = if let Some(cv) = &dl.attn_conv {
                 let hrefs: Vec<&[f32]> = h.chunks_exact(ne).collect();
-                let dyn_w = matvec_rows(&cv.proj, &hrefs);
+                let dyn_w = cv.proj.mv(dev, &hrefs);
                 let pre = dflash2_conv(&h, &dyn_w, &cv.base, ne, self.conv_gs, self.conv_k, b_len, 0);
                 (pre, Some(dyn_w))
             } else {
@@ -348,9 +379,9 @@ impl<'a> MuseDFlash<'a> {
             };
 
             let qrefs: Vec<&[f32]> = q_in.chunks_exact(ne).collect();
-            let mut qs = matvec_rows(&dl.wq, &qrefs);
-            let mut ks_blk = matvec_rows(&dl.wk, &qrefs);
-            let vs_blk = matvec_rows(&dl.wv, &qrefs);
+            let mut qs = dl.wq.mv(dev, &qrefs);
+            let mut ks_blk = dl.wk.mv(dev, &qrefs);
+            let vs_blk = dl.wv.mv(dev, &qrefs);
 
             let mut tmp = vec![0.0f32; hd];
             for t in 0..b_len {
@@ -421,7 +452,7 @@ impl<'a> MuseDFlash<'a> {
             });
 
             let arefs: Vec<&[f32]> = att.chunks_exact(nh * hd).collect();
-            let mut o = matvec_rows(&dl.wo, &arefs);
+            let mut o = dl.wo.mv(dev, &arefs);
             if let (Some(cv), Some(dyn_w)) = (&dl.attn_conv, &attn_dyn) {
                 o = dflash2_conv(&o, dyn_w, &cv.base, ne, self.conv_gs, self.conv_k, b_len, 1);
             }
@@ -433,19 +464,19 @@ impl<'a> MuseDFlash<'a> {
             }
             let (m_in, ffn_dyn) = if let Some(cv) = &dl.ffn_conv {
                 let hrefs: Vec<&[f32]> = h.chunks_exact(ne).collect();
-                let dyn_w = matvec_rows(&cv.proj, &hrefs);
+                let dyn_w = cv.proj.mv(dev, &hrefs);
                 let pre = dflash2_conv(&h, &dyn_w, &cv.base, ne, self.conv_gs, self.conv_k, b_len, 0);
                 (pre, Some(dyn_w))
             } else {
                 (h.clone(), None)
             };
             let mrefs: Vec<&[f32]> = m_in.chunks_exact(ne).collect();
-            let mut gy = matvec_rows(&dl.gate, &mrefs);
-            let uy = matvec_rows(&dl.up, &mrefs);
+            let mut gy = dl.gate.mv(dev, &mrefs);
+            let uy = dl.up.mv(dev, &mrefs);
             for (g, u) in gy.iter_mut().zip(&uy) { *g = silu(*g) * *u; }
-            let nf = dl.gate.rows;
+            let nf = dl.gate.m.rows;
             let grefs: Vec<&[f32]> = gy.chunks_exact(nf).collect();
-            let mut fo = matvec_rows(&dl.down, &grefs);
+            let mut fo = dl.down.mv(dev, &grefs);
             if let (Some(cv), Some(dyn_w)) = (&dl.ffn_conv, &ffn_dyn) {
                 fo = dflash2_conv(&fo, dyn_w, &cv.base, ne, self.conv_gs, self.conv_k, b_len, 1);
             }
@@ -462,7 +493,7 @@ impl<'a> MuseDFlash<'a> {
         let n_voc = logits.len() / k_eff;
 
         if let Some(sel) = &self.selector {
-            let h_proj = matvec_rows(&sel.hidden, &drefs);
+            let h_proj = sel.hidden.mv(dev, &drefs);
             let k_top = sel.top_k.min(n_voc).max(1);
             let rank = sel.rank;
             let mut pred = anchor;
@@ -482,13 +513,13 @@ impl<'a> MuseDFlash<'a> {
                 },
             ).collect();
             for (pos, cands) in candidates.iter().enumerate() {
-                sel.pred.row_into(pred as usize, &mut pred_vec);
+                sel.pred.m.row_into(pred as usize, &mut pred_vec);
                 let hp = &h_proj[pos * rank..(pos + 1) * rank];
                 for r in 0..rank { q_vec[r] = pred_vec[r] * hp[r]; }
                 let mut best_tok = cands[0].0 as u32;
                 let mut best_s = f32::NEG_INFINITY;
                 for &(idx, u) in cands {
-                    sel.succ.row_into(idx, &mut succ_vec);
+                    sel.succ.m.row_into(idx, &mut succ_vec);
                     let s = u + dot(&q_vec, &succ_vec);
                     if s > best_s {
                         best_s = s;

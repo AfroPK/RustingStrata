@@ -39,10 +39,12 @@ const SPV: &[(&str, &[u8])] = &[
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
+    ("gemm_f_r2", include_bytes!("spv/gemm_f_r2.spv")),
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
     ("gemmi", include_bytes!("spv/gemmi.spv")),
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
     ("gemmi_dp", include_bytes!("spv/gemmi_dp.spv")),
+    ("gemmi_r2", include_bytes!("spv/gemmi_r2.spv")),
     ("gemmi_mm", include_bytes!("spv/gemmi_mm.spv")),
     ("gemm_f_mm", include_bytes!("spv/gemm_f_mm.spv")),
     ("gemmi_s", include_bytes!("spv/gemmi_s.spv")),
@@ -91,6 +93,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("qsa_select", include_bytes!("spv/qsa_select.spv")),
     ("rms_norm", include_bytes!("spv/rms_norm.spv")),
     ("rope_neox", include_bytes!("spv/rope_neox.spv")),
+    ("rope_pair", include_bytes!("spv/rope_pair.spv")),
+    ("sigmoid_mul", include_bytes!("spv/sigmoid_mul.spv")),
     ("router_topk", include_bytes!("spv/router_topk.spv")),
     ("ssm_gates", include_bytes!("spv/ssm_gates.spv")),
     ("situ", include_bytes!("spv/situ.spv")),
@@ -260,6 +264,8 @@ struct Inner {
     delta_sg: u32,
     /// AMD RDNA3 / RDNA3.5 (gfx11xx) or iGPU whose small L2 cache hurts from next-layer MoE prefetch.
     gfx11: bool,
+    /// AMD RDNA2 (gfx103x, e.g. RX 6750 XT): takes the r2 batched GEMM kernels (gemmi_r2 / gemm_f_r2).
+    rdna2: bool,
     /// gemv_q: a matrix with fewer rows than this many workgroups (rows / 8) splits each row over several subgroups
     /// (0 = never, except on Intel: 128).
     gemv_wgs: u32,
@@ -567,6 +573,10 @@ impl Vk {
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
         let limits = dev_props.limits;
         let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let name_up = dev_props.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().to_uppercase());
+        // AMD RDNA2 (gfx103x): the r2 batched GEMM kernels (gemmi_r2 / gemm_f_r2) are tuned for its 40 CUs / wave32.
+        let rdna2 = !wave64 && dev_props.vendor_id == 0x1002 && !igpu
+            && ["RX 6", "W6", "GFX103", "NAVI2", "V620"].iter().any(|k| name_up.contains(k));
         // shaderFloat64: the kernels that use double have FP64-free variants (`SPV_NOFP64`), taken when the device has none
         // (Intel Arc) or with STRATA_VK_NO_FP64 set, to try them on a device that does.
         let fp64 = std::env::var_os("STRATA_VK_NO_FP64").is_none() && {
@@ -677,7 +687,9 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
-        let gemv_wgs = if intel { 128 } else { 0 };
+        // RDNA2 (40 CUs): a matrix with fewer workgroups than this splits each row over several subgroups so
+        // wide FFN matrices (19,968 rows) still fill the device. Measured on the RX 6750 XT.
+        let gemv_wgs = if intel { 128 } else if rdna2 { 80 } else { 0 };
         let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
         let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
         let mm_sg = if intel && sg.min_subgroup_size <= 8 { 8 } else { 32 };  // Intel: the smallest size, as llama.cpp
@@ -687,7 +699,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, rdna2, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1269,8 +1281,15 @@ impl Vk {
 
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
+    /// Whether `ty` runs on the int8 GEMM path on this Vulkan device. Like CUDA's `mmq_on`, dp4a devices
+    /// (without int8 tensor cores) also take `IQ2_XS` and `IQ2_S` (measured ~2.9x faster than the scalar f16 GEMM).
+    fn mmq_ty(&self, ty: GgmlType) -> bool {
+        crate::cuda::Gpu::mmq(ty)
+            || (self.0.coop_i8 == 0 && self.0.dp4 && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
+    }
+
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        if !self.mmq_ty(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(q8.0.addr())); }
         let need = n_x * (cols + cols / 8 + cols / 4);
@@ -1294,7 +1313,7 @@ impl Vk {
         let reuse = same && q8.1 == key;
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
-        let int8 = crate::cuda::Gpu::mmq(ty) && cols.is_multiple_of(128);
+        let int8 = self.mmq_ty(ty) && cols.is_multiple_of(128);
         let f = !int8 || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
         // A dense GEMM of few workgroups runs as gemm_fs/gemmi_s (cooperative matrices only), 32 positions a
         // workgroup (as on CUDA).
@@ -1302,9 +1321,33 @@ impl Vk {
         let grid = if sm { [grid[0], nd.div_ceil(32), 1] } else { grid };
         let tail = [&(rows as u32) as &dyn Arg, &nk, &act, &w_scale];
         // gemmi loads q8 rows 16 bytes at a time: their stride (cols * 11 / 8) is aligned only for cols % 128 == 0.
+        let r2 = self.0.rdna2 && !self.0.mm && std::env::var_os("STRATA_VK_NO_R2_GEMM").is_none();
         if f {
             if !same { q8.1 = None; }
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+            if !self.0.coop && r2 {
+                if tiles == 0 {
+                    // XM = 16 positions per workgroup for a verify block, 32 or 64 as the batch grows.
+                    let xm = if nd <= 16 { 16u32 } else if nd <= 32 || grid[0] * nd.div_ceil(64) < 80 { 32u32 } else { 64u32 };
+                    let r2_spec = [&spec[..], &[xm, 4 * xm, 0, 128]].concat();
+                    return self.run("gemm_f_r2", &r2_spec, [grid[0], nd.div_ceil(xm as usize), 1], &args);
+                }
+                let in_batch = self.0.st().batch;
+                let mut dispatch_tiles = || -> anyhow::Result<()> {
+                    let s16 = [&spec[..], &[16u32, 64, 0, 16]].concat();
+                    self.run("gemm_f_r2", &s16, grid, &args)?;
+                    if n_x > 16 {
+                        let s32 = [&spec[..], &[32u32, 128, 16, 32]].concat();
+                        self.run("gemm_f_r2", &s32, grid, &args)?;
+                    }
+                    if n_x > 32 {
+                        let s64 = [&spec[..], &[64u32, 256, 32, 128]].concat();
+                        self.run("gemm_f_r2", &s64, grid, &args)?;
+                    }
+                    Ok(())
+                };
+                return if in_batch { dispatch_tiles() } else { self.batch(&mut dispatch_tiles) };
+            }
             self.run(if !self.0.coop { if self.0.mm { "gemm_f_mm" } else { "gemm_f_dp" } } else if sm { "gemm_fs" } else { "gemm_f" }, &spec, grid, &args)?;
             // Tile lists: gemm_f skips the tiles of at most 32 positions, which gemm_fs takes (as gemms_* on CUDA).
             if self.0.coop && tiles != 0 { self.run("gemm_fs", &spec, grid, &args)?; }
@@ -1331,6 +1374,28 @@ impl Vk {
             return Ok(());
         }
         let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &y, &(nd as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+        if self.0.coop_i8 == 0 && r2 {
+            if tiles == 0 {
+                let xm = if nd <= 16 { 16u32 } else if nd <= 32 || grid[0] * nd.div_ceil(64) < 80 { 32u32 } else { 64u32 };
+                let r2_spec = [&spec[..], &[xm, 4 * xm, 0, 128]].concat();
+                return self.run("gemmi_r2", &r2_spec, [grid[0], nd.div_ceil(xm as usize), 1], &args);
+            }
+            let in_batch = self.0.st().batch;
+            let mut dispatch_tiles = || -> anyhow::Result<()> {
+                let s16 = [&spec[..], &[16u32, 64, 0, 16]].concat();
+                self.run("gemmi_r2", &s16, grid, &args)?;
+                if n_x > 16 {
+                    let s32 = [&spec[..], &[32u32, 128, 16, 32]].concat();
+                    self.run("gemmi_r2", &s32, grid, &args)?;
+                }
+                if n_x > 32 {
+                    let s64 = [&spec[..], &[64u32, 256, 32, 128]].concat();
+                    self.run("gemmi_r2", &s64, grid, &args)?;
+                }
+                Ok(())
+            };
+            return if in_batch { dispatch_tiles() } else { self.batch(&mut dispatch_tiles) };
+        }
         let (gk, gks) = match self.0.coop_i8 { 32 => ("gemmi", "gemmi_s"), 16 => ("gemmi_16", "gemmi_s_16"), _ => ("gemmi_dp", "gemmi_dp") };
         self.run(if self.0.coop_i8 == 0 { if self.0.mm { "gemmi_mm" } else { "gemmi_dp" } } else if sm { gks } else { gk }, &spec, grid, &args)?;
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
@@ -1378,7 +1443,7 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
-    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
+    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && self.mmq_ty(ty) }
     fn device(&self) -> String {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())
@@ -1890,6 +1955,13 @@ impl Backend for Vk {
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &step, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &(lo as u32), &(hi as u32), &0u32, &0u32, &0u32, &0u32, &0u32])
+    }
+    fn rope_pair(&self, x: u64, stride: usize, rows: usize, per_tok: usize, per: usize, step: u64, base: f32) -> anyhow::Result<()> {
+        let ts = (base as f64).powf(-2.0 / per as f64);
+        self.run("rope_pair", &[], [rows / per_tok, 1, 1], &[&x, &step, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(per_tok as u32)])
+    }
+    fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> {
+        self.run("sigmoid_mul", &[], [n.div_ceil(256), 1, 1], &[&x, &gate, &(n as u32)])
     }
     fn rope_interleaved(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
         let [t, y, z, _] = sections.map(|n| n as u32);

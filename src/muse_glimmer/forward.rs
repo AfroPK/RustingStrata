@@ -176,6 +176,8 @@ pub struct MuseModel<'a> {
     pub toks: Vec<u32>,
     capture_layers: Vec<usize>,
     pending_feats: Vec<Vec<f32>>,
+    /// Vulkan/CUDA forward (STRATA_MUSE_GPU=0 keeps the host reference path).
+    dev: Option<super::device::MuseDevice>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,9 +212,20 @@ fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> 
 impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
+        // The device forward owns its own copy of every weight, so the host matrices are only loaded when it is off.
+        let dev = if std::env::var("STRATA_MUSE_GPU").ok().as_deref() == Some("0") { None } else {
+            match super::device::MuseDevice::new(g, &cfg, cfg.n_ctx) {
+                Ok(d) => Some(d),
+                Err(e) => { crate::say!("muse: device forward unavailable ({e:#}); using the host reference"); None }
+            }
+        };
+        let on_dev = dev.is_some();
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
-            let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}")).with_context(|| format!("blk.{il}.{n}"));
+            let m = |n: &str| {
+                let name = format!("blk.{il}.{n}");
+                if on_dev { Mat::load_host(g, &name) } else { Mat::load(g, &name) }.with_context(|| name.clone())
+            };
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
             layers.push(Layer {
                 attn_norm: v("attn_norm.weight")?,
@@ -232,10 +245,11 @@ impl<'a> MuseModel<'a> {
             });
         }
         let n = cfg.n_layer;
+        let out_w = if on_dev { Mat::load_host(g, "output.weight")? } else { Mat::load(g, "output.weight")? };
         Ok(Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
-            out_w: Mat::load(g, "output.weight")?,
+            out_w,
             layers,
             k_cache: (0..n).map(|_| Vec::new()).collect(),
             v_cache: (0..n).map(|_| Vec::new()).collect(),
@@ -243,6 +257,7 @@ impl<'a> MuseModel<'a> {
             toks: Vec::new(),
             capture_layers: Vec::new(),
             pending_feats: Vec::new(),
+            dev,
             cfg,
         })
     }
@@ -260,7 +275,18 @@ impl<'a> MuseModel<'a> {
     }
 
     /// Target lm_head rows without the logit scale / softcap (DFlash selector input).
-    pub fn lm_head_rows(&self, xs: &[&[f32]]) -> Vec<f32> { matvec_rows(&self.out_w, xs) }
+    pub fn lm_head_rows(&self, xs: &[&[f32]]) -> Vec<f32> {
+        if let Some(d) = self.dev.as_ref() {
+            if let Ok(v) = d.lm_head_rows(xs) { return v }
+        }
+        matvec_rows(&self.out_w, xs)
+    }
+
+    /// The device forward, when this model runs on one.
+    pub fn device(&self) -> Option<&super::device::MuseDevice> { self.dev.as_ref() }
+
+    /// The backend the device forward owns (for the DFlash drafter's weights).
+    pub fn device_backend(&self) -> Option<&dyn crate::backend::Backend> { self.dev.as_ref().map(|d| d.backend()) }
 
     pub fn reset(&mut self) {
         for k in &mut self.k_cache { k.clear(); }
@@ -268,6 +294,54 @@ impl<'a> MuseModel<'a> {
         self.cache_base.fill(0);
         self.toks.clear();
         self.pending_feats.clear();
+        if let Some(d) = self.dev.as_mut() { d.reset(); }
+    }
+
+    /// The same forward on the device: the host computes the input embeddings (lookup + weightless RMS norm), then
+    /// every layer runs as backend kernels and only the requested logits and captured layers come back.
+    fn forward_seq_dev(&mut self, seq: &[(u32, Option<&[f32]>)], want: Want) -> Vec<Vec<f32>> {
+        let nt = seq.len();
+        if nt == 0 { return Vec::new(); }
+        let cfg = &self.cfg;
+        let n = cfg.n_embd;
+        let eps = cfg.eps;
+        for (id, _) in seq { self.toks.push(*id); }
+        let capture = self.capture_layers.clone();
+        let mut x = vec![0f32; nt * n];
+        {
+            let mut raw = vec![0f32; n];
+            let mut normed = vec![0f32; n];
+            for (t, (id, emb)) in seq.iter().enumerate() {
+                if let Some(e) = emb {
+                    assert_eq!(e.len(), n, "embedding width mismatch");
+                    rms_norm(e, eps, &mut normed);
+                } else {
+                    self.tok_embd.row_into(*id as usize, &mut raw);
+                    rms_norm(&raw, eps, &mut normed);
+                }
+                x[t * n..(t + 1) * n].copy_from_slice(&normed);
+            }
+        }
+        let rows: Vec<usize> = match want {
+            Want::None => Vec::new(),
+            Want::Last => vec![nt - 1],
+            Want::All => (0..nt).collect(),
+        };
+        let dev = self.dev.as_mut().expect("device forward");
+        let (mut logits, feats) = match dev.forward(&x, nt, &rows, &capture) {
+            Ok(v) => v,
+            Err(e) => { crate::say!("muse: device forward failed ({e:#}); stopping"); std::process::exit(1) }
+        };
+        if !capture.is_empty() {
+            for t in 0..nt {
+                let mut f = Vec::with_capacity(capture.len() * n);
+                for layer in &feats { f.extend_from_slice(&layer[t * n..(t + 1) * n]); }
+                self.pending_feats.push(f);
+            }
+        }
+        let (scale, cap) = (cfg.logit_scale, cfg.softcap);
+        for row in &mut logits { super::device::post_logits(row, scale, cap); }
+        logits
     }
 
     fn attention(&self, il: usize, q: &[f32], p0: usize, nt: usize) -> Vec<f32> {
@@ -337,6 +411,7 @@ impl<'a> MuseModel<'a> {
 
     /// Forward `seq` tokens, appending their K/V rows (and captured layer features).
     fn forward_seq(&mut self, seq: &[(u32, Option<&[f32]>)], want: Want) -> Vec<Vec<f32>> {
+        if self.dev.is_some() { return self.forward_seq_dev(seq, want); }
         let nt = seq.len();
         if nt == 0 { return Vec::new(); }
         let cfg = &self.cfg;
@@ -478,15 +553,25 @@ impl<'a> MuseModel<'a> {
     /// consume captured features without holding the whole prompt in memory.
     pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
         let Some((last, head)) = seq.split_last() else { return Vec::new() };
-        let chunk: usize = std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
+        let mut chunk: usize = std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
+        if self.dev.is_some() { chunk = chunk.min(super::device::PREFILL_CHUNK); }
+        let dbg = std::env::var_os("STRATA_MUSE_DEBUG").is_some();
         for c in head.chunks(chunk) {
+            let t0 = std::time::Instant::now();
             self.forward_seq(c, Want::None);
+            if dbg { eprintln!("muse dbg: prefill chunk {} tok {:.1} ms", c.len(), t0.elapsed().as_secs_f64()*1e3); }
             crate::term::prefilled(c.len());
+            let t1 = std::time::Instant::now();
             if !self.capture_layers.is_empty() { flush(self); }
+            if dbg && !self.capture_layers.is_empty() { eprintln!("muse dbg: prefill flush {:.1} ms", t1.elapsed().as_secs_f64()*1e3); }
         }
+        let t0 = std::time::Instant::now();
         let logits = self.forward_seq(std::slice::from_ref(last), Want::Last).into_iter().next().unwrap_or_default();
+        if dbg { eprintln!("muse dbg: prefill last {:.1} ms", t0.elapsed().as_secs_f64()*1e3); }
+        let t1 = std::time::Instant::now();
         if !self.capture_layers.is_empty() { flush(self); }
+        if dbg && !self.capture_layers.is_empty() { eprintln!("muse dbg: prefill flush {:.1} ms", t1.elapsed().as_secs_f64()*1e3); }
         logits
     }
 
@@ -514,20 +599,24 @@ impl<'a> MuseModel<'a> {
             self.toks.truncate(keep_len);
             if !self.capture_layers.is_empty() { self.pending_feats.truncate(pf0 + next_idx + 1); }
             let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
-            for il in 0..self.cfg.n_layer {
-                let base = self.cache_base[il];
-                if keep_len <= base {
-                    self.k_cache[il].clear();
-                    self.v_cache[il].clear();
-                    self.cache_base[il] = keep_len;
-                } else {
-                    let rows = keep_len - base;
-                    self.k_cache[il].truncate(rows * kvw);
-                    self.v_cache[il].truncate(rows * kvw);
+            if let Some(d) = self.dev.as_mut() {
+                d.set_pos(keep_len);
+            } else {
+                for il in 0..self.cfg.n_layer {
+                    let base = self.cache_base[il];
+                    if keep_len <= base {
+                        self.k_cache[il].clear();
+                        self.v_cache[il].clear();
+                        self.cache_base[il] = keep_len;
+                    } else {
+                        let rows = keep_len - base;
+                        self.k_cache[il].truncate(rows * kvw);
+                        self.v_cache[il].truncate(rows * kvw);
+                    }
                 }
             }
         }
-        self.trim_cache();
+        if self.dev.is_none() { self.trim_cache(); }
         (accepted, logits.swap_remove(next_idx))
     }
 }
