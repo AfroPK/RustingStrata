@@ -330,6 +330,109 @@ pub(crate) fn unpack_q2k(b: &[u8], mut emit: impl FnMut(usize, i16, f32, f32)) {
     }
 }
 
+/// Quantize `src` (length multiple of 256) into GGML `Q2_K` blocks (84 bytes per 256 elements).
+pub fn quantize_row_q2k(src: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(src.len() % 256, 0);
+    debug_assert_eq!(dst.len(), (src.len() / 256) * 84);
+    for (x, b) in src.chunks_exact(256).zip(dst.chunks_exact_mut(84)) {
+        b.fill(0);
+        let mut s_raw = [0.0f32; 16];
+        let mut m_raw = [0.0f32; 16];
+        let mut max_s = 0.0f32;
+        let mut max_m = 0.0f32;
+        for sb in 0..16 {
+            let sub = &x[sb * 16..(sb + 1) * 16];
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            for &v in sub { mn = mn.min(v); mx = mx.max(v); }
+            let m = (-mn).max(0.0);
+            let range = if mn < 0.0 { mx - mn } else { mx.max(0.0) };
+            let s = range / 3.0;
+            s_raw[sb] = s;
+            m_raw[sb] = m;
+            max_s = max_s.max(s);
+            max_m = max_m.max(m);
+        }
+        let d_h = f16::from_f32(max_s / 15.0);
+        let m_h = f16::from_f32(max_m / 15.0);
+        let d = d_h.to_f32();
+        let dmin = m_h.to_f32();
+        b[80..82].copy_from_slice(&d_h.to_le_bytes());
+        b[82..84].copy_from_slice(&m_h.to_le_bytes());
+        for sb in 0..16 {
+            let ls = if d > 0.0 { (s_raw[sb] / d).round().clamp(0.0, 15.0) as u8 } else { 0 };
+            let lm = if dmin > 0.0 { (m_raw[sb] / dmin).round().clamp(0.0, 15.0) as u8 } else { 0 };
+            b[sb] = ls | (lm << 4);
+            let dl = d * ls as f32;
+            let ml = dmin * lm as f32;
+            let inv = if dl > 0.0 { 1.0 / dl } else { 0.0 };
+            let q_base = 16 + (sb / 8) * 32;
+            let shift = ((sb % 8) / 2) * 2;
+            let half = sb % 2;
+            let sub = &x[sb * 16..(sb + 1) * 16];
+            for l in 0..16 {
+                let q = if inv > 0.0 { ((sub[l] + ml) * inv).round().clamp(0.0, 3.0) as u8 } else { 0 };
+                b[q_base + l + 16 * half] |= q << shift;
+            }
+        }
+    }
+}
+
+/// Quantize `src` (length multiple of 256) into GGML `Q3_K` blocks (110 bytes per 256 elements).
+pub fn quantize_row_q3k(src: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(src.len() % 256, 0);
+    debug_assert_eq!(dst.len(), (src.len() / 256) * 110);
+    for (x, b) in src.chunks_exact(256).zip(dst.chunks_exact_mut(110)) {
+        b.fill(0);
+        let mut s_raw = [0.0f32; 16];
+        let mut max_s = 0.0f32;
+        for sb in 0..16 {
+            let sub = &x[sb * 16..(sb + 1) * 16];
+            let mut max_pos = 0.0f32;
+            let mut max_neg = 0.0f32;
+            for &v in sub {
+                if v > max_pos { max_pos = v; }
+                if -v > max_neg { max_neg = -v; }
+            }
+            // Signed 3-bit codes span [-4, 3]: scale covers both positive (+3) and negative (-4) extremes.
+            let s = (max_pos / 3.0).max(max_neg / 4.0);
+            s_raw[sb] = s;
+            if s > max_s { max_s = s; }
+        }
+        let d_h = f16::from_f32(max_s / 31.0);
+        let d_all = d_h.to_f32();
+        b[108..110].copy_from_slice(&d_h.to_le_bytes());
+        let mut us = [32u8; 16];
+        for sb in 0..16 {
+            let sc_i = if d_all > 0.0 { (s_raw[sb] / d_all).round().clamp(0.0, 31.0) as i32 } else { 0 };
+            us[sb] = (sc_i + 32) as u8;
+            let dl = d_all * sc_i as f32;
+            let inv = if dl > 0.0 { 1.0 / dl } else { 0.0 };
+            let group = sb / 8;
+            let shift = ((sb % 8) / 2) * 2;
+            let half = sb % 2;
+            let q_base = 32 + group * 32;
+            let mask = 1u8 << (group * 4 + shift / 2);
+            let sub = &x[sb * 16..(sb + 1) * 16];
+            for l in 0..16 {
+                let v = if inv > 0.0 { (sub[l] * inv).round().clamp(-4.0, 3.0) as i32 } else { 0 };
+                let i = l + 16 * half;
+                let qu = (v + 4) as u8;
+                b[q_base + i] |= (qu & 3) << shift;
+                if qu >= 4 { b[i] |= mask; }
+            }
+        }
+        for j in 0..4 {
+            b[96 + j] = (us[j] & 0xF) | ((us[j + 8] & 0xF) << 4);
+            b[100 + j] = (us[j + 4] & 0xF) | ((us[j + 12] & 0xF) << 4);
+            b[104 + j] = ((us[j] >> 4) & 3)
+                | (((us[j + 4] >> 4) & 3) << 2)
+                | (((us[j + 8] >> 4) & 3) << 4)
+                | (((us[j + 12] >> 4) & 3) << 6);
+        }
+    }
+}
+
 /// The 16 6-bit scales of a Q3_K block (bias 32 not removed).
 pub(crate) fn q3k_scales(b: &[u8]) -> [i8; 16] {
     let mut aux = [0u32; 4];
@@ -966,5 +1069,31 @@ mod tests {
         assert!(bf16_to_mxfp8_exact(&bf16_bytes(&w), 32).is_none());
         assert!(bf16_to_mxfp8_exact(&bf16_bytes(&[1.0; 48]), 48).is_none());
         assert!(bf16_to_mxfp8_exact(&bf16_bytes(&[1.0; 96]), 64).is_none());
+    }
+
+    #[test]
+    fn quantize_q2k_and_q3k_roundtrip() {
+        let mut src = vec![0.0f32; 512];
+        let mut s = 0x1234_5678u64;
+        for (i, x) in src.iter_mut().enumerate() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((s >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+            *x = if i >= 256 && i < 272 { 0.0 } else { u * (1.0 + (i / 16 % 4) as f32 * 0.5) };
+        }
+        let mut q3 = vec![0u8; 2 * 110];
+        quantize_row_q3k(&src, &mut q3);
+        let mut out3 = vec![0.0f32; 512];
+        dequant_row(GgmlType::Q3K, &q3, &mut out3);
+        let rmse3 = (src.iter().zip(&out3).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / 512.0).sqrt();
+        assert!(rmse3 < 0.25, "Q3_K rmse {rmse3}");
+        assert!(out3[256..272].iter().all(|&v| v == 0.0));
+
+        let mut q2 = vec![0u8; 2 * 84];
+        quantize_row_q2k(&src, &mut q2);
+        let mut out2 = vec![0.0f32; 512];
+        dequant_row(GgmlType::Q2K, &q2, &mut out2);
+        let rmse2 = (src.iter().zip(&out2).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / 512.0).sqrt();
+        assert!(rmse2 < 0.45, "Q2_K rmse {rmse2}");
+        assert!(out2[256..272].iter().all(|&v| v == 0.0));
     }
 }

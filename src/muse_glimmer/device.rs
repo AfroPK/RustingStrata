@@ -23,21 +23,26 @@ use crate::gguf::Gguf;
 use crate::quant::GgmlType;
 use anyhow::{Context, Result, ensure};
 
-/// Tokens per prefill forward (the activation scratch is sized for this many rows).
-pub const PREFILL_CHUNK: usize = 256;
+/// Default tokens per prefill forward (`STRATA_MUSE_CHUNK` overrides, 64..=1024; falls back to 256 if tight on VRAM).
+pub const PREFILL_CHUNK: usize = 512;
 /// Most tokens one verify forward carries (DFlash block: anchor + up to 15 drafts).
 pub const VERIFY_MAX: usize = 16;
-/// Rows a windowed K/V keeps past the window, so a full prefill chunk or verify block and its compaction always fit.
-const SWA_SLACK: usize = PREFILL_CHUNK + VERIFY_MAX + 16;
 /// Windowed layers drop rows in multiples of this, keeping every row's position mod 128 intact.
 const DROP_STEP: usize = 128;
-/// Global K/V rows allocated at the start; grows (doubling) as the context fills. 16384 covers the full 12.7K
+/// Global K/V rows allocated at the start; grows in `KV_STEP` increments up to `kv_max`. 16384 covers the full 12.7K
 /// needle without a mid-prefill reallocation, which needs old and new rows alive at once and failed on the 12 GB
 /// card when the desktop had the process within ~30 MB of the WDDM budget.
 const KV_START: usize = 16384;
-/// Rows of the device-resident DFlash capture buffers (one per captured layer): a prefill chunk plus a verify block
-/// and the decode steps a paused drafter lets pile up before its next commit.
-pub const CAP_ROWS: usize = PREFILL_CHUNK + 2 * VERIFY_MAX;
+/// Global K/V growth increment past `KV_START` (8192 rows = ~31 MiB q4 across 13 global layers, avoiding 2x doubling spikes).
+const KV_STEP: usize = 8192;
+
+/// Snapshot of the sliding-window K/V ring right after prefill (global layers keep all rows 0..pos and need no copy).
+pub struct DeviceCheckpoint {
+    pos: usize,
+    swa_base: usize,
+    swa_k: Vec<Vec<u8>>,
+    swa_v: Vec<Vec<u8>>,
+}
 
 /// One layer's weights and norms, resident on the device.
 struct DLayer {
@@ -111,6 +116,10 @@ pub struct MuseDevice {
     sc: Scratch,
     /// Positions attended so far.
     pub pos: usize,
+    /// Maximum tokens per prefill forward (sized by `STRATA_MUSE_CHUNK`, default 512 with 256 fallback).
+    prefill_chunk: usize,
+    /// Rows of each device-resident DFlash capture buffer (`prefill_chunk + 2 * VERIFY_MAX`).
+    cap_capacity: usize,
     /// Verify batches of this many tokens and up go through `gemm_dense` instead of `gemvn`.
     mv_gemm_from: usize,
     /// DFlash capture kept on the device: captured layer k's hidden rows go to `capt[k]` (`CAP_ROWS` rows of n) from
@@ -193,7 +202,37 @@ impl MuseDevice {
         let out_w = upload_mat(g, "output.weight", gpu.as_ref())?;
 
         let kvw = nkv * hd;
-        let swa_rows = (cfg.window + SWA_SLACK).div_ceil(DROP_STEP) * DROP_STEP;
+        let req_chunk = std::env::var("STRATA_MUSE_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|c| c.clamp(64, 1024))
+            .unwrap_or(PREFILL_CHUNK);
+        let alloc_scratch = |t: usize| -> Result<Scratch> {
+            Ok(Scratch {
+                x: gpu.zeros::<f32>(t * n)?,
+                xn: gpu.zeros::<f32>(t * n)?,
+                q: gpu.zeros::<f32>(t * nh * hd)?,
+                k: gpu.zeros::<f32>(t * kvw)?,
+                v: gpu.zeros::<f32>(t * kvw)?,
+                gate: gpu.zeros::<f32>(t * nh * hd)?,
+                att: gpu.zeros::<f32>(t * nh * hd)?,
+                attp: gpu.zeros::<f32>(VERIFY_MAX * nh * ATT_SPLITS * (hd + 2))?,
+                fg: gpu.zeros::<f32>(t * n_ff)?,
+                fu: gpu.zeros::<f32>(t * n_ff)?,
+                fd: gpu.zeros::<f32>(t * n)?,
+                post: gpu.zeros::<f32>(t * n)?,
+                xq: gpu.zeros::<u8>(VERIFY_MAX * (n_ff.max(n).max(nh * hd)) * 9 / 8 + 4096)?,
+                logits: gpu.zeros::<f32>(VERIFY_MAX * n_vocab)?,
+                amax: gpu.zeros::<i32>(VERIFY_MAX)?,
+            })
+        };
+        let (prefill_chunk, sc) = match alloc_scratch(req_chunk.max(VERIFY_MAX)) {
+            Ok(sc) => (req_chunk, sc),
+            Err(_) if req_chunk > 256 => (256, alloc_scratch(256)?),
+            Err(e) => return Err(e),
+        };
+        let swa_slack = prefill_chunk + VERIFY_MAX + 16;
+        let swa_rows = (cfg.window + swa_slack).div_ceil(DROP_STEP) * DROP_STEP;
         let kv_ctx = KV_START.min(ctx.max(1));
         let mut kc = Vec::with_capacity(cfg.n_layer);
         let mut vc = Vec::with_capacity(cfg.n_layer);
@@ -210,27 +249,10 @@ impl MuseDevice {
             vc.push(gpu.zeros::<u16>(vb)?);
             cap.push(rows);
         }
-
-        let t = PREFILL_CHUNK.max(VERIFY_MAX);
-        let sc = Scratch {
-            x: gpu.zeros::<f32>(t * n)?,
-            xn: gpu.zeros::<f32>(t * n)?,
-            q: gpu.zeros::<f32>(t * nh * hd)?,
-            k: gpu.zeros::<f32>(t * kvw)?,
-            v: gpu.zeros::<f32>(t * kvw)?,
-            gate: gpu.zeros::<f32>(t * nh * hd)?,
-            att: gpu.zeros::<f32>(t * nh * hd)?,
-            attp: gpu.zeros::<f32>(VERIFY_MAX * nh * ATT_SPLITS * (hd + 2))?,
-            fg: gpu.zeros::<f32>(t * n_ff)?,
-            fu: gpu.zeros::<f32>(t * n_ff)?,
-            fd: gpu.zeros::<f32>(t * n)?,
-            post: gpu.zeros::<f32>(t * n)?,
-            xq: gpu.zeros::<u8>(VERIFY_MAX * (n_ff.max(n).max(nh * hd)) * 9 / 8 + 4096)?,
-            logits: gpu.zeros::<f32>(VERIFY_MAX * n_vocab)?,
-            amax: gpu.zeros::<i32>(VERIFY_MAX)?,
-        };
+        let t = prefill_chunk.max(VERIFY_MAX);
+        let cap_capacity = prefill_chunk + 2 * VERIFY_MAX;
         if std::env::var_os("STRATA_MUSE_DEBUG").is_some() {
-            eprintln!("muse dbg: device open {:.0} ms, weights+scratch upload {:.0} ms", t_open.as_secs_f64()*1e3, t_new.elapsed().as_secs_f64()*1e3);
+            eprintln!("muse dbg: device open {:.0} ms, weights+scratch upload {:.0} ms (chunk {prefill_chunk})", t_open.as_secs_f64()*1e3, t_new.elapsed().as_secs_f64()*1e3);
         }
         let step_g = gpu.zeros::<i32>(2 * t)?;
         let step_s = gpu.zeros::<i32>(2 * t)?;
@@ -267,6 +289,8 @@ impl MuseDevice {
             step_s,
             sc,
             pos: 0,
+            prefill_chunk,
+            cap_capacity,
             mv_gemm_from: std::env::var("STRATA_MUSE_MV_GEMM").ok().and_then(|v| v.parse().ok()).unwrap_or(VERIFY_MAX + 1),
             cap_gpu: false,
             capt: Vec::new(),
@@ -282,6 +306,42 @@ impl MuseDevice {
         self.cap_rows.set(0);
         self.cap_skip.set(0);
         self.cap_drop_before = 0;
+    }
+
+    /// Snapshot the windowed K/V layers to host RAM (~26 MB for Muse 30B q4) so a prefix mismatch inside the
+    /// assistant's reply can rewind to the end of the previous prompt without re-prefilling the whole context.
+    pub fn checkpoint(&self) -> Result<DeviceCheckpoint> {
+        let mut swa_k = Vec::new();
+        let mut swa_v = Vec::new();
+        for il in 0..self.layers.len() {
+            if !self.swa[il] { continue; }
+            let used = self.pos.saturating_sub(self.swa_base).min(self.cap[il]);
+            let mut kb = vec![0u8; used * self.k_row[il]];
+            let mut vb = vec![0u8; used * self.v_row[il]];
+            if !kb.is_empty() { self.g.dtoh(&self.kc[il], 0, &mut kb)?; }
+            if !vb.is_empty() { self.g.dtoh(&self.vc[il], 0, &mut vb)?; }
+            swa_k.push(kb);
+            swa_v.push(vb);
+        }
+        Ok(DeviceCheckpoint { pos: self.pos, swa_base: self.swa_base, swa_k, swa_v })
+    }
+
+    /// Restore a checkpoint taken earlier in the same session (global layers retained rows 0..ck.pos in place).
+    pub fn restore(&mut self, ck: &DeviceCheckpoint) -> Result<()> {
+        ensure!(ck.pos <= self.kv_ctx, "muse: checkpoint pos {} exceeds global kv_ctx {}", ck.pos, self.kv_ctx);
+        let mut si = 0usize;
+        for il in 0..self.layers.len() {
+            if !self.swa[il] { continue; }
+            if !ck.swa_k[si].is_empty() { self.g.htod(&ck.swa_k[si], &self.kc[il], 0)?; }
+            if !ck.swa_v[si].is_empty() { self.g.htod(&ck.swa_v[si], &self.vc[il], 0)?; }
+            si += 1;
+        }
+        self.pos = ck.pos;
+        self.swa_base = ck.swa_base;
+        self.cap_rows.set(0);
+        self.cap_skip.set(0);
+        self.cap_drop_before = 0;
+        Ok(())
     }
 
     /// Skip capture (and the drafter's commit work) for positions below `pos`: a windowed drafter never reads them.
@@ -307,6 +367,12 @@ impl MuseDevice {
     }
 
     pub fn capture_on_gpu(&self) -> bool { self.cap_gpu }
+
+    pub fn prefill_chunk(&self) -> usize { self.prefill_chunk }
+
+    pub fn cap_capacity(&self) -> usize { self.cap_capacity }
+
+    pub fn pending_capture_rows(&self) -> usize { self.cap_rows.get() }
 
     /// Captured layer `k`'s rows (`CAP_ROWS` x n floats; the first `take_capture().1` rows are pending).
     pub fn capture_buf(&self, k: usize) -> Option<&Buf> { self.capt.get(k) }
@@ -375,12 +441,11 @@ impl MuseDevice {
     fn qw(&self) -> usize { self.nh * self.hd }
     fn kvw(&self) -> usize { self.nkv * self.hd }
 
-    /// Grow the global-layer caches so they hold `upto` rows.
+    /// Grow the global-layer caches in `KV_STEP` increments so they hold `upto` rows without 2x doubling spikes.
     fn grow_kv(&mut self, upto: usize) -> Result<()> {
         if upto <= self.kv_ctx { return Ok(()) }
         ensure!(upto <= self.kv_max, "muse: context of {upto} positions exceeds --ctx {}", self.kv_max);
-        let mut new_cap = self.kv_ctx.max(1);
-        while new_cap < upto { new_cap = (new_cap * 2).min(self.kv_max).max(upto); }
+        let new_cap = upto.div_ceil(KV_STEP).saturating_mul(KV_STEP).min(self.kv_max).max(upto);
         let kvw = self.kvw();
         let used = self.pos;
         for il in 0..self.layers.len() {
@@ -464,7 +529,7 @@ impl MuseDevice {
     /// Run the 52 transformer layers and final output projection for `nt` tokens, leaving raw logits in `sc.logits`
     /// (`logit_rows.len() * n_vocab` floats) and captured layer hidden states in `fbuf`.
     fn forward_body(&mut self, x_host: &[f32], nt: usize, logit_rows: &[usize], capture: &[usize]) -> Result<Vec<Buf>> {
-        ensure!(nt >= 1 && nt <= PREFILL_CHUNK, "muse: forward of {nt} tokens");
+        ensure!(nt >= 1 && nt <= self.prefill_chunk, "muse: forward of {nt} tokens (chunk {})", self.prefill_chunk);
         ensure!(x_host.len() == nt * self.n, "muse: embedding has {} values, expected {}", x_host.len(), nt * self.n);
         self.prepare(nt)?;
         let sc = &self.sc;
@@ -482,8 +547,8 @@ impl MuseDevice {
         let cap_gpu = self.cap_gpu && !capture.is_empty();
         let cap_keep = cap_gpu && (self.cap_rows.get() > 0 || self.pos + nt > self.cap_drop_before);
         if cap_keep {
-            while self.capt.len() < capture.len() { self.capt.push(self.g.zeros::<f32>(CAP_ROWS * n)?); }
-            if self.cap_rows.get() + nt > CAP_ROWS {
+            while self.capt.len() < capture.len() { self.capt.push(self.g.zeros::<f32>(self.cap_capacity * n)?); }
+            if self.cap_rows.get() + nt > self.cap_capacity {
                 self.cap_skip.set(self.cap_skip.get() + self.cap_rows.replace(0));
             }
         }
@@ -570,7 +635,7 @@ impl MuseDevice {
                     self.g.dtod(&sc.x, 0, &self.capt[k], cap_off, nt * n * 4)?;
                 } else {
                     // Park the layer's rows in their own buffer; every capture is read back after the last layer.
-                    while fbuf.len() <= k { fbuf.push(self.g.zeros::<f32>(PREFILL_CHUNK * n)?); }
+                    while fbuf.len() <= k { fbuf.push(self.g.zeros::<f32>(self.prefill_chunk * n)?); }
                     self.g.dtod(&sc.x, 0, &fbuf[k], 0, nt * n * 4)?;
                 }
             } else {

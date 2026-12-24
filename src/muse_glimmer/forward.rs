@@ -183,6 +183,14 @@ pub struct MuseModel<'a> {
     dev: Option<super::device::MuseDevice>,
 }
 
+pub struct ModelCheckpoint {
+    pub toks: Vec<u32>,
+    dev: Option<super::device::DeviceCheckpoint>,
+    cache_base: Vec<usize>,
+    swa_k: Vec<Vec<f32>>,
+    swa_v: Vec<Vec<f32>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Want { None, Last, All }
 
@@ -315,6 +323,50 @@ impl<'a> MuseModel<'a> {
         self.toks.clear();
         self.pending_feats.clear();
         if let Some(d) = self.dev.as_mut() { d.reset(); }
+    }
+
+    pub fn checkpoint(&self) -> Result<ModelCheckpoint> {
+        let dev = self.dev.as_ref().map(|d| d.checkpoint()).transpose()?;
+        let (mut swa_k, mut swa_v) = (Vec::new(), Vec::new());
+        if dev.is_none() {
+            for il in 0..self.cfg.n_layer {
+                if self.cfg.swa[il] {
+                    swa_k.push(self.k_cache[il].clone());
+                    swa_v.push(self.v_cache[il].clone());
+                }
+            }
+        }
+        Ok(ModelCheckpoint {
+            toks: self.toks.clone(),
+            dev,
+            cache_base: self.cache_base.clone(),
+            swa_k,
+            swa_v,
+        })
+    }
+
+    pub fn restore(&mut self, ck: &ModelCheckpoint) -> Result<()> {
+        if let (Some(d), Some(dck)) = (self.dev.as_mut(), ck.dev.as_ref()) {
+            d.restore(dck)?;
+        } else {
+            let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
+            let mut si = 0usize;
+            for il in 0..self.cfg.n_layer {
+                if self.cfg.swa[il] {
+                    self.k_cache[il] = ck.swa_k[si].clone();
+                    self.v_cache[il] = ck.swa_v[si].clone();
+                    si += 1;
+                } else {
+                    let keep_rows = ck.toks.len().saturating_sub(ck.cache_base[il]);
+                    self.k_cache[il].truncate(keep_rows * kvw);
+                    self.v_cache[il].truncate(keep_rows * kvw);
+                }
+                self.cache_base[il] = ck.cache_base[il];
+            }
+        }
+        self.toks = ck.toks.clone();
+        self.pending_feats.clear();
+        Ok(())
     }
 
     /// The same forward on the device: the host computes the input embeddings (lookup + weightless RMS norm), then
@@ -625,33 +677,32 @@ impl<'a> MuseModel<'a> {
     /// `flush` runs after every forwarded chunk when layer capture is enabled, so a drafter can
     /// consume captured features without holding the whole prompt in memory.
     pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
-        let Some((last, head)) = seq.split_last() else { return Vec::new() };
+        if seq.is_empty() { return Vec::new(); }
         let mut chunk: usize = std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
-            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
-        if self.dev.is_some() { chunk = chunk.min(super::device::PREFILL_CHUNK); }
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(super::device::PREFILL_CHUNK).max(1);
+        if let Some(d) = self.dev.as_ref() { chunk = chunk.min(d.prefill_chunk()); }
         let dbg = std::env::var_os("STRATA_MUSE_DEBUG").is_some();
         // A windowed drafter only reads the last `capture_window` prompt positions: rows further back are skipped
         // (their positions still advance the drafter's absolute counter, as `cap_skip` does for dropped rows).
         if let Some(d) = self.dev.as_mut() {
-            let drop_before = if self.capture_window > 0 { (seq.len() + 1).saturating_sub(self.capture_window) } else { 0 };
+            let end_pos = self.toks.len() + seq.len();
+            let drop_before = if self.capture_window > 0 { end_pos.saturating_sub(self.capture_window) } else { 0 };
             d.set_capture_drop_before(drop_before);
         }
-        for c in head.chunks(chunk) {
+        let n_chunks = seq.len().div_ceil(chunk);
+        let mut logits = Vec::new();
+        for (ci, c) in seq.chunks(chunk).enumerate() {
+            let is_last = ci + 1 == n_chunks;
+            if is_last && let Some(d) = self.dev.as_mut() { d.set_capture_drop_before(0); }
             let t0 = std::time::Instant::now();
-            self.forward_seq(c, Want::None);
-            if dbg { eprintln!("muse dbg: prefill chunk {} tok {:.1} ms", c.len(), t0.elapsed().as_secs_f64()*1e3); }
+            let out = self.forward_seq(c, if is_last { Want::Last } else { Want::None });
+            if is_last { logits = out.into_iter().next().unwrap_or_default(); }
+            if dbg { eprintln!("muse dbg: prefill chunk {} tok {:.1} ms{}", c.len(), t0.elapsed().as_secs_f64()*1e3, if is_last { " (last)" } else { "" }); }
             crate::term::prefilled(c.len());
             let t1 = std::time::Instant::now();
             if !self.capture_layers.is_empty() { flush(self); }
             if dbg && !self.capture_layers.is_empty() { eprintln!("muse dbg: prefill flush {:.1} ms", t1.elapsed().as_secs_f64()*1e3); }
         }
-        let t0 = std::time::Instant::now();
-        if let Some(d) = self.dev.as_mut() { d.set_capture_drop_before(0); }
-        let logits = self.forward_seq(std::slice::from_ref(last), Want::Last).into_iter().next().unwrap_or_default();
-        if dbg { eprintln!("muse dbg: prefill last {:.1} ms", t0.elapsed().as_secs_f64()*1e3); }
-        let t1 = std::time::Instant::now();
-        if !self.capture_layers.is_empty() { flush(self); }
-        if dbg && !self.capture_layers.is_empty() { eprintln!("muse dbg: prefill flush {:.1} ms", t1.elapsed().as_secs_f64()*1e3); }
         logits
     }
 

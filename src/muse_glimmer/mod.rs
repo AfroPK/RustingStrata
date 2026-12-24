@@ -412,7 +412,50 @@ fn unescape_xml(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
 }
 
-fn parse_atem_calls(body: &str, fallback: &str) -> Vec<(String, Json)> {
+/// Return true if `tools` declares `param_name` of `fn_name` as a string (not an object/array/scalar), so a
+/// string value that happens to be valid JSON (e.g. writing `tauri.conf.json`) stays a `Json::Str`.
+fn param_expects_string(tools: &[Json], fn_name: &str, param_name: &str, raw_val: &str) -> bool {
+    let check_fn = |f: &Json| -> Option<bool> {
+        let prop = f.get("parameters").get("properties").get(param_name);
+        if matches!(prop, Json::Null) { return None; }
+        match prop.get("type") {
+            Json::Str(s) => Some(s == "string"),
+            Json::Arr(a) => {
+                let has_str = a.iter().any(|x| x.as_str() == Some("string"));
+                let has_null = a.iter().any(|x| x.as_str() == Some("null"));
+                let has_other = a.iter().any(|x| matches!(x.as_str(), Some("object" | "array" | "number" | "integer" | "boolean")));
+                if has_str && !has_other {
+                    Some(!(has_null && raw_val.trim() == "null"))
+                } else {
+                    Some(false)
+                }
+            }
+            _ => None,
+        }
+    };
+    for tool in tools {
+        if tool.get("type").as_str() == Some("namespace") {
+            let ns = tool.get("name").as_str().unwrap_or("");
+            if let Json::Arr(members) = tool.get("tools") {
+                for m in members {
+                    let mfn = if matches!(m.get("function"), Json::Obj(_)) { m.get("function") } else { m };
+                    let mname = mfn.get("name").as_str().unwrap_or("");
+                    if fn_name == mname || fn_name == format!("{ns}.{mname}") {
+                        return check_fn(mfn).unwrap_or(false);
+                    }
+                }
+            }
+        } else {
+            let f = if matches!(tool.get("function"), Json::Obj(_)) { tool.get("function") } else { tool };
+            if f.get("name").as_str() == Some(fn_name) {
+                return check_fn(f).unwrap_or(false);
+            }
+        }
+    }
+    false
+}
+
+fn parse_atem_calls(body: &str, fallback: &str, tools: &[Json]) -> Vec<(String, Json)> {
     let mut calls = Vec::new();
     let mut rest = body;
     while let Some(p) = rest.find("<atem:invoke") {
@@ -442,10 +485,14 @@ fn parse_atem_calls(body: &str, fallback: &str) -> Vec<(String, Json)> {
                 Some(e) => (&a[vstart..vstart + e], &a[vstart + e + "</atem:parameter>".len()..]),
                 None => (&a[vstart..], ""),
             };
-            let jv = match serde_json::from_str::<serde_json::Value>(val) {
-                Ok(serde_json::Value::String(s)) => Json::Str(s),
-                Ok(v) => serde_json::from_str::<Json>(&v.to_string()).unwrap_or_else(|_| Json::Str(val.to_string())),
-                Err(_) => Json::Str(val.to_string()),
+            let jv = if param_expects_string(tools, &name, &key, val) {
+                Json::Str(val.to_string())
+            } else {
+                match serde_json::from_str::<serde_json::Value>(val) {
+                    Ok(serde_json::Value::String(s)) => Json::Str(s),
+                    Ok(v) => serde_json::from_str::<Json>(&v.to_string()).unwrap_or_else(|_| Json::Str(val.to_string())),
+                    Err(_) => Json::Str(val.to_string()),
+                }
             };
             args.push((key, jv));
             r = next;
@@ -458,6 +505,10 @@ fn parse_atem_calls(body: &str, fallback: &str) -> Vec<(String, Json)> {
 
 /// Parse a Muse Glimmer ATEM reply (`to=self` reasoning, `to=user`/`to=commentary` content, `to=<tool>` tool calls).
 pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
+    parse_reply_with_tools(text, tools_allowed, &[])
+}
+
+pub fn parse_reply_with_tools(text: &str, tools_allowed: bool, tools: &[Json]) -> ParsedReply {
     let mut out = ParsedReply::default();
     let mut i = 0usize;
     while i < text.len() {
@@ -497,7 +548,7 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
             "self" => out.reasoning.push_str(body),
             "user" | "commentary" => out.content.push_str(body),
             other => {
-                let calls = parse_atem_calls(body, other);
+                let calls = parse_atem_calls(body, other, tools);
                 if !calls.is_empty() {
                     if tools_allowed { out.calls.extend(calls); }
                     else { out.content.push_str(body); }
@@ -509,6 +560,229 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
         i = next_i;
     }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    Think,
+    Content,
+}
+
+#[derive(Debug, Clone)]
+enum StreamRole {
+    Think,
+    Content,
+    Bare,
+    Tool(String),
+}
+
+#[derive(Debug, Clone)]
+enum StreamState {
+    Header,
+    Body(StreamRole),
+}
+
+/// Incremental ATEM reply splitter for live SSE streaming (`to=self` -> `reasoning_content`,
+/// `to=user`/`to=commentary` -> `content`, `to=<tool>` -> buffered `tool_calls`).
+struct StreamSplitter<'a> {
+    state: StreamState,
+    buf: String,
+    bare_buf: String,
+    tool_buf: String,
+    tools_allowed: bool,
+    tools: &'a [Json],
+    stops: &'a [String],
+    calls: Vec<(String, Json)>,
+    stop_hit: bool,
+}
+
+impl<'a> StreamSplitter<'a> {
+    fn new(tools_allowed: bool, tools: &'a [Json], stops: &'a [String]) -> Self {
+        Self {
+            state: StreamState::Header,
+            buf: String::new(),
+            bare_buf: String::new(),
+            tool_buf: String::new(),
+            tools_allowed,
+            tools,
+            stops,
+            calls: Vec::new(),
+            stop_hit: false,
+        }
+    }
+
+    fn holdback(&self) -> usize {
+        let mut max_h = 0usize;
+        for tag in [EOM, EOT, START].into_iter().chain(self.stops.iter().map(String::as_str)) {
+            if tag.len() <= 1 { continue; }
+            let cap = (tag.len() - 1).min(self.buf.len());
+            for k in (max_h + 1..=cap).rev() {
+                if tag.is_char_boundary(k) && self.buf.ends_with(&tag[..k]) {
+                    max_h = k;
+                    break;
+                }
+            }
+        }
+        max_h
+    }
+
+    fn flush_tool(&mut self, name: &str, on_emit: &mut impl FnMut(StreamKind, &str) -> bool) -> bool {
+        let body = std::mem::take(&mut self.tool_buf);
+        let parsed = parse_atem_calls(&body, name, self.tools);
+        if !parsed.is_empty() {
+            if self.tools_allowed {
+                self.calls.extend(parsed);
+                true
+            } else {
+                on_emit(StreamKind::Content, &body)
+            }
+        } else if !body.is_empty() {
+            on_emit(StreamKind::Content, &body)
+        } else {
+            true
+        }
+    }
+
+    fn push(&mut self, piece: &str, mut on_emit: impl FnMut(StreamKind, &str) -> bool) -> bool {
+        self.buf.push_str(piece);
+        loop {
+            match self.state.clone() {
+                StreamState::Header => {
+                    let Some(mpos) = self.buf.find(MESSAGE) else { break };
+                    let role = {
+                        let header = &self.buf[..mpos];
+                        let explicit = if let Some(rp) = header.rfind(" to=") {
+                            Some(&header[rp + 4..])
+                        } else {
+                            header.trim_start().strip_prefix("to=")
+                        };
+                        if let Some(recip) = explicit {
+                            let recip_raw = recip.trim();
+                            let recip = recip_raw.rsplit_once(START).map_or(recip_raw, |x| x.1);
+                            let recip = recip.strip_prefix("assistant").map_or(recip, str::trim).trim();
+                            match recip {
+                                "self" => Some(StreamRole::Think),
+                                "user" | "commentary" => Some(StreamRole::Content),
+                                other => Some(StreamRole::Tool(other.to_string())),
+                            }
+                        } else {
+                            let h = header.trim();
+                            let h = h.strip_prefix(START).map_or(h, str::trim);
+                            if h.is_empty() || h == "assistant" {
+                                Some(StreamRole::Bare)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    self.buf.drain(..mpos + MESSAGE.len());
+                    if let Some(r) = role {
+                        self.state = StreamState::Body(r);
+                    }
+                }
+                StreamState::Body(role) => {
+                    // Find earliest segment terminator or user stop string.
+                    let mut best_tag: Option<(usize, usize, bool)> = None; // (pos, len, is_eot)
+                    for tag in [EOM, EOT, START] {
+                        if let Some(p) = self.buf.find(tag)
+                            && best_tag.is_none_or(|(bp, _, _)| p < bp)
+                        {
+                            best_tag = Some((p, tag.len(), tag == EOT));
+                        }
+                    }
+                    let mut best_stop: Option<usize> = None;
+                    for s in self.stops {
+                        if !s.is_empty()
+                            && let Some(p) = self.buf.find(s.as_str())
+                            && best_stop.is_none_or(|bp| p < bp)
+                        {
+                            best_stop = Some(p);
+                        }
+                    }
+                    if let Some(sp) = best_stop && best_tag.is_none_or(|(tp, _, _)| sp <= tp) {
+                        let seg: String = self.buf.drain(..sp).collect();
+                        self.buf.clear();
+                        self.stop_hit = true;
+                        if !seg.is_empty() {
+                            match &role {
+                                StreamRole::Think => { let _ = on_emit(StreamKind::Think, &seg); }
+                                StreamRole::Content => { let _ = on_emit(StreamKind::Content, &seg); }
+                                StreamRole::Bare => { self.bare_buf.push_str(&seg); }
+                                StreamRole::Tool(_) => { self.tool_buf.push_str(&seg); }
+                            }
+                        }
+                        if matches!(role, StreamRole::Bare) && !self.bare_buf.is_empty() {
+                            let b = std::mem::take(&mut self.bare_buf);
+                            let _ = on_emit(StreamKind::Content, &b);
+                        } else if let StreamRole::Tool(name) = &role {
+                            let _ = self.flush_tool(name, &mut on_emit);
+                        }
+                        self.state = StreamState::Header;
+                        return false;
+                    }
+                    if let Some((tp, tlen, is_eot)) = best_tag {
+                        let seg: String = self.buf.drain(..tp).collect();
+                        self.buf.drain(..tlen);
+                        let ok = match &role {
+                            StreamRole::Think => seg.is_empty() || on_emit(StreamKind::Think, &seg),
+                            StreamRole::Content => seg.is_empty() || on_emit(StreamKind::Content, &seg),
+                            StreamRole::Bare => {
+                                self.bare_buf.push_str(&seg);
+                                let b = std::mem::take(&mut self.bare_buf);
+                                if b.is_empty() {
+                                    true
+                                } else {
+                                    let k = if is_eot { StreamKind::Content } else { StreamKind::Think };
+                                    on_emit(k, &b)
+                                }
+                            }
+                            StreamRole::Tool(name) => {
+                                self.tool_buf.push_str(&seg);
+                                self.flush_tool(name, &mut on_emit)
+                            }
+                        };
+                        self.state = StreamState::Header;
+                        if !ok { return false; }
+                        continue;
+                    }
+                    let hold = self.holdback();
+                    let emit_len = self.buf.len().saturating_sub(hold);
+                    if emit_len > 0 {
+                        let seg: String = self.buf.drain(..emit_len).collect();
+                        let ok = match &role {
+                            StreamRole::Think => on_emit(StreamKind::Think, &seg),
+                            StreamRole::Content => on_emit(StreamKind::Content, &seg),
+                            StreamRole::Bare => { self.bare_buf.push_str(&seg); true }
+                            StreamRole::Tool(_) => { self.tool_buf.push_str(&seg); true }
+                        };
+                        if !ok { return false; }
+                    }
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self, mut on_emit: impl FnMut(StreamKind, &str) -> bool) {
+        if let StreamState::Body(role) = self.state.clone() {
+            let tail = std::mem::take(&mut self.buf);
+            match role {
+                StreamRole::Think => { if !tail.is_empty() { let _ = on_emit(StreamKind::Think, &tail); } }
+                StreamRole::Content => { if !tail.is_empty() { let _ = on_emit(StreamKind::Content, &tail); } }
+                StreamRole::Bare => {
+                    self.bare_buf.push_str(&tail);
+                    let b = std::mem::take(&mut self.bare_buf);
+                    if !b.is_empty() { let _ = on_emit(StreamKind::Content, &b); }
+                }
+                StreamRole::Tool(name) => {
+                    self.tool_buf.push_str(&tail);
+                    let _ = self.flush_tool(&name, &mut on_emit);
+                }
+            }
+        }
+        self.state = StreamState::Header;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -530,12 +804,11 @@ fn next_block(block: usize, accepted: usize, max: usize) -> (usize, usize) {
     }
 }
 
-// Measured step cost T_step(B) on the RX 6750 XT (ms), from STRATA_MUSE_DEBUG timings of the Muse-Glimmer 1.5
-// 30B + DFlash-2 Q4_K decode loop: commit + draft_block(B - 1) + verify(B). verify uses gemv_q_m8's TPL = 2 / 4 / 8
-// for nt <= 4 / 8 / 16, so the curve is a staircase: {3, 4} = 67 ms, {5..8} = 88..93 ms, {9..16} = 146..154 ms.
-// B = 2 is an outlier (verify 76 ms: nt = 2 falls back to gemv_q) and is never chosen; B = 1 is the plain
-// single-token step (no speculative draft).
-const DFLASH_STEP_MS: &[(usize, f32)] = &[(1, 34.0), (4, 66.8), (8, 93.1), (16, 154.4)];
+// Measured step cost T_step(B) on the RX 6750 XT (ms), from STRATA_MUSE_DEBUG timings after commit 17a11c62
+// (gemv_q_m8 RPW=2 at TPL=8, fused wq+wgate, dp4a accumulators) + Q3_K DFlash-2: commit + draft_block(B - 1) +
+// verify(B). verify uses gemv_q_m8's TPL = 2 / 4 / 8 for nt <= 4 / 8 / 16: B=4 65.1 ms, B=8 92.6 ms, B=16 155.2 ms.
+// B = 2 is an outlier (nt = 2 falls back to gemv_q) and is never chosen; B = 1 is the plain single-token step (33.8 ms).
+const DFLASH_STEP_MS: &[(usize, f32)] = &[(1, 33.8), (4, 65.1), (8, 92.6), (16, 155.2)];
 
 /// Expected tokens emitted by one speculative step of block size `b` when each drafted token is accepted
 /// independently with probability `p`: 1 + p + ... + p^(b - 1).
@@ -558,7 +831,7 @@ fn pick_block(p: f64, cur: usize, max: usize, step_ms: &[(usize, f32)]) -> usize
         if b > 1 && b > max { continue; }
         let mut r = expected_tokens(p, b) / (ms as f64 / 1000.0);
         if b > 1 { r *= BURST; }
-        if b == cur { r *= 1.08; }
+        if b == cur { r *= 1.05; }
         if r > best_r { best_r = r; best = b; }
     }
     best
@@ -601,6 +874,9 @@ fn decode_tokens(
     let (mut ema_a, mut ema_r) = (1.0f64, 1.0f64);  // decayed MLE counts, Laplace prior p = 0.5
     let mut probe_in = 0usize;                       // tokens until the next probe out of B = 1
     let mut pause = 0;
+    let suffix_on = spec_on && std::env::var("STRATA_MUSE_SUFFIX").ok().as_deref() != Some("0");
+    let mut suf_cool = 0usize;
+    let mut suf_misses = 0u32;
     let has_drafter = df.is_some() && spec_on;
     if !has_drafter { m.drop_pending_feats(); }
     let (mut out, mut shown) = (Vec::new(), 0usize);
@@ -621,6 +897,57 @@ fn decode_tokens(
         if !emit(&out, &mut shown) { break; }
         if out.len() >= n { break; }
         let rem = n - out.len();
+        // Zero-cost CPU suffix drafter fast-path: only fires on high-confidence matches (order >= 8 with DFlash,
+        // order >= 6 without) with draft length scaled to match order so short boilerplate never triggers wasted
+        // verify(16) steps on unseen code.
+        if suffix_on && suf_cool == 0 && rem >= 3 {
+            let min_order = if has_drafter { 8 } else { 6 };
+            let (mut suf, order) = crate::ngram::suffix_draft_with_order(&m.toks, next, rem.min(device::VERIFY_MAX - 1), &eos);
+            if order >= min_order {
+                let order_cap = if order >= 12 { 15 } else if order >= 8 { 7 } else { 3 };
+                suf.truncate(order_cap.min(rem));
+            } else {
+                suf.clear();
+            }
+            if suf.len() >= 3 {
+                if let Some(dflash) = df.as_deref_mut() && has_drafter {
+                    let near_full = m.device().is_some_and(|d| d.pending_capture_rows() + 1 + suf.len() >= d.cap_capacity());
+                    if near_full {
+                        let feats = m.take_pending_feats();
+                        dflash.commit_ctx(&feats, m.device());
+                    }
+                }
+                let dbg = std::env::var_os("STRATA_MUSE_DEBUG").is_some();
+                let t0 = std::time::Instant::now();
+                let accepted = if fast_gpu {
+                    let (acc, nid) = m.verify_greedy_ids(next, &suf, &eos);
+                    next_id = nid;
+                    acc
+                } else {
+                    let (acc, next_logits) = m.verify_greedy(next, &suf, &eos);
+                    logits = next_logits;
+                    acc
+                };
+                if !has_drafter { m.drop_pending_feats(); }
+                if dbg { eprintln!("muse dbg: suffix(o={order},{}) verify({}) {:.1} ms, accepted {}", suf.len(), suf.len() + 1, t0.elapsed().as_secs_f64() * 1e3, accepted.len()); }
+                if accepted.is_empty() {
+                    suf_misses = (suf_misses + 1).min(3);
+                    suf_cool = 4usize << (suf_misses - 1); // 4, 8, 16 token backoff on misses
+                } else {
+                    suf_misses = 0;
+                }
+                drafts.0 += suf.len();
+                drafts.1 += accepted.len();
+                for t in accepted {
+                    out.push(t);
+                    if !emit(&out, &mut shown) { return (out, false); }
+                    if out.len() >= n { return (out, false); }
+                }
+                continue;
+            }
+        } else if suf_cool > 0 {
+            suf_cool -= 1;
+        }
         if block <= 1 && has_drafter && probe_in > 0 {
             // No drafting (low acceptance): the single-token step at the bottom of the loop runs instead; probe back
             // to B = 4 after a while in case the text has become predictable (code, JSON, structured output).
@@ -848,6 +1175,12 @@ pub fn serve<'a>(
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     let max_ctx = m.cfg.n_ctx;
     let mut state_has_images = false;
+    struct TurnCheckpoint {
+        model: forward::ModelCheckpoint,
+        dflash: Option<dflash::DFlashCheckpoint>,
+        logits: Vec<f32>,
+    }
+    let mut turn_ckpt: Option<TurnCheckpoint> = None;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let (mut grids, mut embs) = (vec![], vec![]);
         for msg in &q.messages {
@@ -868,49 +1201,102 @@ pub fn serve<'a>(
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let t = std::time::Instant::now();
-        let keep = if !has_images && !state_has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
-        } else {
-            m.reset();
-            if let Some(d) = df.as_mut() { d.reset(); }
-            0
-        };
-        state_has_images = has_images;
-        let keep_seq = if has_images { 0 } else { keep };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill_seq_with(&seq[keep_seq..], |m| {
-            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
-        }));
+        let (keep_seq, logits) = crate::serve::alive(c, q.stream, || {
+            let can_reuse = !has_images && !state_has_images;
+            if can_reuse && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+                let k = m.toks.len();
+                crate::term::reused(k);
+                let l = m.prefill_seq_with(&seq[k..], |m| {
+                    if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
+                });
+                (k, l)
+            } else if can_reuse
+                && let Some(ck) = &turn_ckpt
+                && ck.model.toks.len() <= ids.len()
+                && ids.starts_with(&ck.model.toks)
+            {
+                let k = ck.model.toks.len();
+                let restored = m.restore(&ck.model).and_then(|()| {
+                    if let (Some(d), Some(dck)) = (df.as_mut(), ck.dflash.as_ref()) {
+                        d.restore(dck, m.device())?;
+                    }
+                    Ok(())
+                });
+                if restored.is_ok() {
+                    crate::term::reused(k);
+                    let l = if k == ids.len() {
+                        ck.logits.clone()
+                    } else {
+                        m.prefill_seq_with(&seq[k..], |m| {
+                            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
+                        })
+                    };
+                    (k, l)
+                } else {
+                    m.reset();
+                    if let Some(d) = df.as_mut() { d.reset(); }
+                    turn_ckpt = None;
+                    crate::term::reused(0);
+                    let l = m.prefill_seq_with(&seq, |m| {
+                        if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
+                    });
+                    (0, l)
+                }
+            } else {
+                m.reset();
+                if let Some(d) = df.as_mut() { d.reset(); }
+                turn_ckpt = None;
+                crate::term::reused(0);
+                let l = m.prefill_seq_with(&seq, |m| {
+                    if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats, m.device()); }
+                });
+                (0, l)
+            }
+        });
+        state_has_images = has_images;
+        if !has_images {
+            turn_ckpt = m.checkpoint().ok().and_then(|mc| {
+                let dc = match df.as_ref() {
+                    Some(d) => Some(d.checkpoint(m.device()).ok()?),
+                    None => None,
+                };
+                Some(TurnCheckpoint { model: mc, dflash: dc, logits: logits.clone() })
+            });
+        } else {
+            turn_ckpt = None;
+        }
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let mut drafts = (0, 0);
         let mut alive = std::time::Instant::now();
-        let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts,
-            |_| !q.stream || crate::serve::held(c, &mut alive));
-        let raw = tok.decode(&out).unwrap_or_default();
         let tools_allowed = q.tool_calls && !q.tools.is_empty();
-        let mut parsed = parse_reply(&raw, tools_allowed);
-        let mut stop_hit = stopped;
-        for s in &q.stop {
-            let cut = |v: &mut String| {
-                if let Some(p) = v.find(s.as_str()) { v.truncate(p); true } else { false }
-            };
-            if cut(&mut parsed.content) | cut(&mut parsed.reasoning) { stop_hit = true; }
-        }
-        let calls: Vec<_> = parsed.calls.iter().enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a.dump()}});
-            if q.stream { c["index"] = k.into(); }
-            c
-        }).collect();
-        let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
-        let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: draft_info };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep_seq}});
         let chunk = |delta: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
         if q.stream {
-            if !parsed.reasoning.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": parsed.reasoning}), None)); }
-            if !parsed.content.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": parsed.content}), None)); }
+            let mut splitter = StreamSplitter::new(tools_allowed, &q.tools, &q.stop);
+            let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts, |piece| {
+                let mut wrote = false;
+                let keep_going = splitter.push(piece, |kind, s| {
+                    wrote = true;
+                    let key = match kind { StreamKind::Think => "reasoning_content", StreamKind::Content => "content" };
+                    write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
+                });
+                if !keep_going { return false; }
+                if wrote { alive = std::time::Instant::now(); true } else { crate::serve::held(c, &mut alive) }
+            });
+            splitter.finish(|kind, s| {
+                let key = match kind { StreamKind::Think => "reasoning_content", StreamKind::Content => "content" };
+                write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
+            });
+            let stop_hit = stopped || splitter.stop_hit;
+            let calls: Vec<_> = splitter.calls.iter().enumerate().map(|(k, (f, a))| {
+                json!({"index": k, "id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a.dump()}})
+            }).collect();
+            let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
+            let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: draft_info };
+            let timings = d.timings(t);
+            let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep_seq}});
             if !calls.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls}), None)); }
             let mut last = chunk(json!({}), Some(done));
             last["usage"] = usage.clone();
@@ -918,14 +1304,33 @@ pub fn serve<'a>(
             let _ = write!(c, "data: {last}\n\n");
             if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
             let _ = write!(c, "data: [DONE]\n\n");
+            Ok(d)
         } else {
+            let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts, |_| true);
+            let raw = tok.decode(&out).unwrap_or_default();
+            let mut parsed = parse_reply_with_tools(&raw, tools_allowed, &q.tools);
+            let mut stop_hit = stopped;
+            for s in &q.stop {
+                let cut = |v: &mut String| {
+                    if let Some(p) = v.find(s.as_str()) { v.truncate(p); true } else { false }
+                };
+                if cut(&mut parsed.content) | cut(&mut parsed.reasoning) { stop_hit = true; }
+            }
+            let calls: Vec<_> = parsed.calls.iter().enumerate().map(|(k, (f, a))| {
+                json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a.dump()}})
+            }).collect();
+            let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
+            let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: draft_info };
+            let timings = d.timings(t);
+            let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep_seq}});
             let mut message = json!({"role": "assistant", "content": parsed.content});
             if !parsed.reasoning.is_empty() { message["reasoning_content"] = parsed.reasoning.into(); }
             if !calls.is_empty() { message["tool_calls"] = calls.into(); }
             let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+            Ok(d)
         }
-        Ok(d)
     }))
 }
 
@@ -1057,5 +1462,112 @@ mod tests {
         assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "note"));
         let p = parse_reply("<|start|>user<|message|>not a reply<|eot|>", false);
         assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn stream_splitter_emits_live_thinking_content_and_tool_calls() {
+        let raw = concat!(
+            " to=self<|message|>Step 1: check repo.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Inspecting now.<|eom|>",
+            "<|start|>assistant to=bash<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"bash\">\n<atem:parameter name=\"cmd\">ls</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        // Feed 3 bytes at a time so every tag (<|message|>, <|eom|>, <|start|>, <|eot|>) is split across chunks.
+        let mut sp = StreamSplitter::new(true, &[], &[]);
+        let (mut think, mut content, mut think_chunks) = (String::new(), String::new(), 0usize);
+        for chunk in raw.as_bytes().chunks(3) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            assert!(sp.push(s, |k, t| {
+                match k {
+                    StreamKind::Think => { think.push_str(t); think_chunks += 1; }
+                    StreamKind::Content => content.push_str(t),
+                }
+                true
+            }));
+        }
+        sp.finish(|k, t| {
+            match k {
+                StreamKind::Think => think.push_str(t),
+                StreamKind::Content => content.push_str(t),
+            }
+            true
+        });
+        assert_eq!(think, "Step 1: check repo.");
+        assert!(think_chunks >= 3, "expected incremental thinking chunks, got {think_chunks}");
+        assert_eq!(content, "Inspecting now.");
+        assert_eq!(sp.calls.len(), 1);
+        assert_eq!(sp.calls[0].0, "bash");
+        assert_eq!(sp.calls[0].1.dump(), r#"{"cmd": "ls"}"#);
+    }
+
+    #[test]
+    fn stream_splitter_handles_bare_segments_and_stop_strings() {
+        let raw = "<|message|>plan<|eom|><|start|>assistant<|message|>final answer<|eot|>";
+        let mut sp = StreamSplitter::new(false, &[], &[]);
+        let (mut think, mut content) = (String::new(), String::new());
+        for ch in raw.chars() {
+            let mut b = [0u8; 4];
+            sp.push(ch.encode_utf8(&mut b), |k, t| {
+                match k {
+                    StreamKind::Think => think.push_str(t),
+                    StreamKind::Content => content.push_str(t),
+                }
+                true
+            });
+        }
+        sp.finish(|k, t| {
+            match k { StreamKind::Think => think.push_str(t), StreamKind::Content => content.push_str(t) }
+            true
+        });
+        assert_eq!((think.as_str(), content.as_str()), ("plan", "final answer"));
+
+        let stops = vec!["STOP".to_string()];
+        let mut sp2 = StreamSplitter::new(false, &[], &stops);
+        let mut out = String::new();
+        let mut cont = true;
+        for ch in " to=user<|message|>hello STOP world".chars() {
+            let mut b = [0u8; 4];
+            cont = sp2.push(ch.encode_utf8(&mut b), |_, t| { out.push_str(t); true });
+            if !cont { break; }
+        }
+        assert!(!cont && sp2.stop_hit);
+        assert_eq!(out, "hello ");
+    }
+
+    #[test]
+    fn atem_keeps_json_file_contents_as_string_when_schema_says_string() {
+        let write_tool: Json = serde_json::from_str(r#"{
+            "type": "function",
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" },
+                        "mode": { "type": "integer" }
+                    }
+                }
+            }
+        }"#).unwrap();
+        let tools = vec![write_tool];
+        let json_body = "{\n  \"$schema\": \"https://schema.tauri.app/config/2.0.0\",\n  \"identifier\": \"com.checkup.app\"\n}\n";
+        let raw = format!(
+            " to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">tauri.conf.json</atem:parameter>\n<atem:parameter name=\"content\">{json_body}</atem:parameter>\n<atem:parameter name=\"mode\">644</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        // Non-streaming parse_reply_with_tools
+        let p = parse_reply_with_tools(&raw, true, &tools);
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.calls[0].0, "write");
+        assert_eq!(p.calls[0].1.get("content").as_str(), Some(json_body));
+        assert!(matches!(p.calls[0].1.get("mode"), Json::Num(_)));
+        // Streaming StreamSplitter
+        let mut sp = StreamSplitter::new(true, &tools, &[]);
+        sp.push(&raw, |_, _| true);
+        sp.finish(|_, _| true);
+        assert_eq!(sp.calls.len(), 1);
+        assert_eq!(sp.calls[0].1.get("content").as_str(), Some(json_body));
+        assert!(matches!(sp.calls[0].1.get("mode"), Json::Num(_)));
     }
 }

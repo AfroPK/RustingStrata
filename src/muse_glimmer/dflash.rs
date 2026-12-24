@@ -184,6 +184,17 @@ struct DfGpu {
     gemm_from: usize,
 }
 
+pub struct DFlashCheckpoint {
+    ctx_len: usize,
+    ctx_base: Vec<usize>,
+    k_cache: Vec<Vec<f32>>,
+    v_cache: Vec<Vec<f32>>,
+    gpu_ring: bool,
+    gpu_swa_base: usize,
+    gpu_k: Vec<Vec<u8>>,
+    gpu_v: Vec<Vec<u8>>,
+}
+
 pub struct MuseDFlash<'a> {
     pub block_size: usize,
     pub mask_token_id: u32,
@@ -262,9 +273,63 @@ fn dflash2_conv(x: &[f32], dyn_w: &[f32], base: &[f32], h: usize, gs: usize, k: 
     out
 }
 
+/// `STRATA_DFLASH_QUANT=q3k|q2k`: requantize large drafter matrices on upload (shrinks Q4_K 1.53 GiB -> ~1.16 GiB
+/// Q3_K or ~0.90 GiB Q2_K so IQ3_XXS + DFlash-2 fits in 12 GB VRAM and reads fewer bytes per draft step).
+fn requant_target() -> Option<GgmlType> {
+    match std::env::var("STRATA_DFLASH_QUANT").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("q3k") | Some("q3_k") => Some(GgmlType::Q3K),
+        Some("q2k") | Some("q2_k") => Some(GgmlType::Q2K),
+        _ => None,
+    }
+}
+
+fn requant_rows(src_ty: GgmlType, src: &[u8], rows: usize, cols: usize, dst_ty: GgmlType) -> Vec<u8> {
+    let srb = src_ty.row_bytes(cols as u64);
+    let drb = dst_ty.row_bytes(cols as u64);
+    let mut dst = vec![0u8; rows * drb];
+    dst.par_chunks_exact_mut(drb).enumerate().for_each(|(r, out_row)| {
+        let mut f32_row = vec![0.0f32; cols];
+        crate::quant::dequant_row(src_ty, &src[r * srb..(r + 1) * srb], &mut f32_row);
+        match dst_ty {
+            GgmlType::Q3K => crate::quant::quantize_row_q3k(&f32_row, out_row),
+            GgmlType::Q2K => crate::quant::quantize_row_q2k(&f32_row, out_row),
+            _ => unreachable!(),
+        }
+    });
+    dst
+}
+
+fn upload_dflash_mat(g: &Gguf, name: &str, dev: &dyn Backend, target: Option<GgmlType>, stats: &mut (usize, usize)) -> Result<GpuTensor> {
+    let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
+    let ty = GgmlType::from_u32(t.ty)?;
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1..].iter().product::<u64>() as usize;
+    let scale = name
+        .strip_suffix(".weight")
+        .and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
+        .filter(|st| st.ty == 0)
+        .and_then(|st| g.bytes(st).try_into().ok())
+        .map_or(1.0, f32::from_le_bytes);
+    let raw = g.bytes(t);
+    stats.0 += raw.len();
+    if let Some(tty) = target
+        && cols % 256 == 0
+        && rows * cols >= 262_144
+        && tty.row_bytes(cols as u64) < ty.row_bytes(cols as u64)
+    {
+        let buf = requant_rows(ty, raw, rows, cols, tty);
+        stats.1 += buf.len();
+        let tensor = crate::weights::Tensor { ty: tty, cols, rows, data: &buf, scale };
+        return dev.upload(&tensor).with_context(|| format!("upload {name} ({})", tty.name()));
+    }
+    stats.1 += raw.len();
+    let tensor = crate::weights::Tensor { ty, cols, rows, data: raw, scale };
+    dev.upload(&tensor).with_context(|| format!("upload {name}"))
+}
+
 /// `name` (`rows` x `parts * pc` columns) uploaded as `parts` matrices of `pc` columns each: slice k holds columns
 /// `k * pc .. (k + 1) * pc` of every row, so `W [x_0; ..; x_{p-1}] = sum_k W_k x_k`.
-fn upload_col_slices(g: &Gguf, name: &str, parts: usize, dev: &dyn Backend) -> Result<Vec<GpuTensor>> {
+fn upload_col_slices(g: &Gguf, name: &str, parts: usize, dev: &dyn Backend, target: Option<GgmlType>, stats: &mut (usize, usize)) -> Result<Vec<GpuTensor>> {
     let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
     let ty = GgmlType::from_u32(t.ty)?;
     let cols = t.dims[0] as usize;
@@ -282,12 +347,27 @@ fn upload_col_slices(g: &Gguf, name: &str, parts: usize, dev: &dyn Backend) -> R
         .map_or(1.0, f32::from_le_bytes);
     let data = g.bytes(t);
     ensure!(data.len() >= rows * rb, "{name}: {} bytes for {rows} rows of {rb}", data.len());
-    (0..parts).map(|k| {
-        let mut buf = Vec::with_capacity(rows * pb);
-        for r in 0..rows { buf.extend_from_slice(&data[r * rb + k * pb..r * rb + (k + 1) * pb]); }
-        let tensor = crate::weights::Tensor { ty, cols: pc, rows, data: &buf, scale };
-        dev.upload(&tensor).with_context(|| format!("upload {name} slice {k}"))
-    }).collect()
+    stats.0 += rows * rb;
+    let do_rq = target.filter(|&tty| pc % 256 == 0 && tty.row_bytes(pc as u64) < pb);
+    let mut out = Vec::with_capacity(parts);
+    let mut buf = vec![0u8; rows * pb];
+    for k in 0..parts {
+        for r in 0..rows {
+            let src = r * rb + k * pb;
+            buf[r * pb..(r + 1) * pb].copy_from_slice(&data[src..src + pb]);
+        }
+        if let Some(tty) = do_rq {
+            let rbuf = requant_rows(ty, &buf, rows, pc, tty);
+            stats.1 += rbuf.len();
+            let tensor = crate::weights::Tensor { ty: tty, cols: pc, rows, data: &rbuf, scale };
+            out.push(dev.upload(&tensor).with_context(|| format!("upload {name} slice {k} ({})", tty.name()))?);
+        } else {
+            stats.1 += buf.len();
+            let tensor = crate::weights::Tensor { ty, cols: pc, rows, data: &buf, scale };
+            out.push(dev.upload(&tensor).with_context(|| format!("upload {name} slice {k}"))?);
+        }
+    }
+    Ok(out)
 }
 
 /// Pick the drafter token per position: the top-k target candidates of each row, rescored by the low-rank
@@ -683,11 +763,14 @@ impl<'a> MuseDFlash<'a> {
         let parts = self.target_layers.len();
         ensure!(self.fc.m.cols == parts * n, "dflash: fc.weight has {} columns for {parts} captured layers of {n}", self.fc.m.cols);
         ensure!(self.block_size <= VERIFY_MAX + 1, "dflash: block size {} is over the device drafter's {}", self.block_size, VERIFY_MAX + 1);
-        let m = |name: &str| upload_mat(g, name, b);
+        let target_q = requant_target();
+        let mut rq_stats = (0usize, 0usize);
+        let t_rq = std::time::Instant::now();
+        let m_exact = |name: &str| upload_mat(g, name, b);
         let v = |name: &str| upload_vec(g, name, b);
         let conv = |il: usize, part: &str, has: bool| -> Result<Option<GConv>> {
             if !has { return Ok(None) }
-            Ok(Some(GConv { proj: m(&format!("blk.{il}.{part}_conv_proj.weight"))?, base: v(&format!("blk.{il}.{part}_conv_base"))? }))
+            Ok(Some(GConv { proj: m_exact(&format!("blk.{il}.{part}_conv_proj.weight"))?, base: v(&format!("blk.{il}.{part}_conv_base"))? }))
         };
         // Windowed ring: the window, a commit chunk, a draft block and the DROP_STEP rounding of a compaction.
         let ring = self.swa_window > 0 && self.swa.iter().all(|&s| s);
@@ -709,13 +792,13 @@ impl<'a> MuseDFlash<'a> {
                 ffn_norm: v(&format!("blk.{il}.ffn_norm.weight"))?,
                 attn_conv: conv(il, "attn", dl.attn_conv.is_some())?,
                 ffn_conv: conv(il, "ffn", dl.ffn_conv.is_some())?,
-                wq: m(&format!("blk.{il}.attn_q.weight"))?,
-                wk: m(&format!("blk.{il}.attn_k.weight"))?,
-                wv: m(&format!("blk.{il}.attn_v.weight"))?,
-                wo: m(&format!("blk.{il}.attn_output.weight"))?,
-                gate: m(&format!("blk.{il}.ffn_gate.weight"))?,
-                up: m(&format!("blk.{il}.ffn_up.weight"))?,
-                down: m(&format!("blk.{il}.ffn_down.weight"))?,
+                wq: upload_dflash_mat(g, &format!("blk.{il}.attn_q.weight"), b, target_q, &mut rq_stats)?,
+                wk: upload_dflash_mat(g, &format!("blk.{il}.attn_k.weight"), b, target_q, &mut rq_stats)?,
+                wv: upload_dflash_mat(g, &format!("blk.{il}.attn_v.weight"), b, target_q, &mut rq_stats)?,
+                wo: upload_dflash_mat(g, &format!("blk.{il}.attn_output.weight"), b, target_q, &mut rq_stats)?,
+                gate: upload_dflash_mat(g, &format!("blk.{il}.ffn_gate.weight"), b, target_q, &mut rq_stats)?,
+                up: upload_dflash_mat(g, &format!("blk.{il}.ffn_up.weight"), b, target_q, &mut rq_stats)?,
+                down: upload_dflash_mat(g, &format!("blk.{il}.ffn_down.weight"), b, target_q, &mut rq_stats)?,
                 kc: b.zeros::<u16>(kb)?,
                 vc: b.zeros::<u16>(vb)?,
                 swa: self.swa.get(il).copied().unwrap_or(false),
@@ -731,9 +814,14 @@ impl<'a> MuseDFlash<'a> {
             layers.push(gl);
         }
         let sel_hidden = match &self.selector {
-            Some(_) => Some(m("selector_hidden.weight")?),
+            Some(_) => Some(m_exact("selector_hidden.weight")?),
             None => None,
         };
+        let fc_slices = upload_col_slices(g, "fc.weight", parts, b, target_q, &mut rq_stats)?;
+        if let Some(tty) = target_q && rq_stats.1 < rq_stats.0 {
+            let (orig_mb, new_mb) = (rq_stats.0 as f64 / (1024.0 * 1024.0), rq_stats.1 as f64 / (1024.0 * 1024.0));
+            crate::say!("dflash: requantized weights to {} ({new_mb:.0} MiB vs {orig_mb:.0} MiB, saved {:.0} MiB in {:.2} s)", tty.name(), orig_mb - new_mb, t_rq.elapsed().as_secs_f64());
+        }
         let rank = self.selector.as_ref().map_or(1, |s| s.rank);
         let vm = VERIFY_MAX;
         let nl = self.layers.len();
@@ -749,7 +837,7 @@ impl<'a> MuseDFlash<'a> {
         let gemm_from = if gemm_ok { std::env::var("STRATA_DFLASH_GEMM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) } else { 0 };
         Ok(DfGpu {
             sh,
-            fc: upload_col_slices(g, "fc.weight", parts, b)?,
+            fc: fc_slices,
             enc_norm: v("enc.output_norm.weight")?,
             out_norm: v("output_norm.weight")?,
             layers,
@@ -808,6 +896,60 @@ impl<'a> MuseDFlash<'a> {
         self.ctx_base.fill(0);
         self.ctx_len = 0;
         if let Some(gp) = self.gpu.as_mut() { gp.swa_base = 0; }
+    }
+
+    pub fn checkpoint(&self, dev: Option<&MuseDevice>) -> Result<DFlashCheckpoint> {
+        let mut gpu_k = Vec::new();
+        let mut gpu_v = Vec::new();
+        let mut gpu_swa_base = 0usize;
+        let mut gpu_ring = false;
+        if let (Some(gp), Some(d)) = (self.gpu.as_ref(), dev) {
+            gpu_ring = gp.ring;
+            gpu_swa_base = gp.swa_base;
+            if gp.ring {
+                let g = d.backend();
+                let used = self.ctx_len.saturating_sub(gp.swa_base).min(gp.rows);
+                for l in &gp.layers {
+                    let mut kb = vec![0u8; used * gp.k_row];
+                    let mut vb = vec![0u8; used * gp.v_row];
+                    if !kb.is_empty() { g.dtoh(&l.kc, 0, &mut kb)?; }
+                    if !vb.is_empty() { g.dtoh(&l.vc, 0, &mut vb)?; }
+                    gpu_k.push(kb);
+                    gpu_v.push(vb);
+                }
+            }
+        }
+        let host = self.gpu.is_none();
+        Ok(DFlashCheckpoint {
+            ctx_len: self.ctx_len,
+            ctx_base: if host { self.ctx_base.clone() } else { Vec::new() },
+            k_cache: if host { self.k_cache.clone() } else { Vec::new() },
+            v_cache: if host { self.v_cache.clone() } else { Vec::new() },
+            gpu_ring,
+            gpu_swa_base,
+            gpu_k,
+            gpu_v,
+        })
+    }
+
+    pub fn restore(&mut self, ck: &DFlashCheckpoint, dev: Option<&MuseDevice>) -> Result<()> {
+        if let (Some(gp), Some(d)) = (self.gpu.as_mut(), dev) {
+            if gp.ring && ck.gpu_ring {
+                let g = d.backend();
+                ensure!(ck.gpu_k.len() == gp.layers.len(), "dflash: checkpoint layer count mismatch");
+                for (i, l) in gp.layers.iter().enumerate() {
+                    if !ck.gpu_k[i].is_empty() { g.htod(&ck.gpu_k[i], &l.kc, 0)?; }
+                    if !ck.gpu_v[i].is_empty() { g.htod(&ck.gpu_v[i], &l.vc, 0)?; }
+                }
+            }
+            gp.swa_base = ck.gpu_swa_base;
+        } else {
+            self.ctx_base = ck.ctx_base.clone();
+            self.k_cache = ck.k_cache.clone();
+            self.v_cache = ck.v_cache.clone();
+        }
+        self.ctx_len = ck.ctx_len;
+        Ok(())
     }
 
     /// Project newly accepted target hidden features into each drafter layer's K/V context cache. The device drafter
