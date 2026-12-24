@@ -503,9 +503,8 @@ impl MuseDevice {
 
             if use_q {
                 self.g.batch(&mut || {
-                    self.g.gemvq(&l.wq, sc.xn.addr(), n, xq, sc.q.addr(), qw, nt)?;
-                    self.g.gemvq2(&l.wk, &l.wv, sc.xn.addr(), n, xq, sc.k.addr(), sc.v.addr(), nt)?;
-                    self.g.gemvq(&l.wgate, sc.xn.addr(), n, xq, sc.gate.addr(), qw, nt)
+                    self.g.gemvq2(&l.wq, &l.wgate, sc.xn.addr(), n, xq, sc.q.addr(), sc.gate.addr(), nt)?;
+                    self.g.gemvq2(&l.wk, &l.wv, sc.xn.addr(), n, xq, sc.k.addr(), sc.v.addr(), nt)
                 })?;
             } else {
                 // One quantized copy of xn serves all four projections (SAME_X).

@@ -733,7 +733,7 @@ impl Vk {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
         let m8 = rdna2 && std::env::var_os("STRATA_VK_NO_M8").is_none();
-        let m8_rpw = std::env::var("STRATA_VK_M8_RPW").ok().and_then(|v| v.parse::<u32>().ok()).filter(|r| *r == 2 || *r == 4).unwrap_or(0);
+        let m8_rpw = std::env::var("STRATA_VK_M8_RPW").ok().and_then(|v| v.parse::<u32>().ok()).filter(|r| *r == 1 || *r == 2 || *r == 4).unwrap_or(0);
         let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, rdna2, m8, m8_rpw, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, pcache, pcache_file, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
@@ -1335,9 +1335,16 @@ impl Vk {
     /// workgroups (8 per CU on the 40-CU RX 6750 XT), e.g. the 6656-row down projection.
     fn m8_cfg(&self, ty: GgmlType, rows: usize, cols: usize, nt: usize, split: u32) -> Option<(Vec<u32>, [usize; 3])> {
         if !self.0.m8 || nt < 3 || split != 1 || !cols.is_multiple_of(256) { return None; }
-        let tpl: usize = if nt <= 4 { 2 } else if nt <= 8 { 4 } else { 8 };
+        static MAX_TPL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let max_tpl = *MAX_TPL.get_or_init(|| {
+            std::env::var("STRATA_VK_M8_MAX_TPL").ok().and_then(|v| v.parse::<usize>().ok()).filter(|t| matches!(*t, 2 | 4 | 8)).unwrap_or(8)
+        });
+        let tpl: usize = (if nt <= 4 { 2 } else if nt <= 8 { 4 } else { 8 }).min(max_tpl);
         let gy = nt.div_ceil(2 * tpl);
-        let rpw: usize = match self.0.m8_rpw { 0 => if rows.div_ceil(32) * gy < 320 { 2 } else { 4 }, r => r as usize };
+        let rpw: usize = match self.0.m8_rpw {
+            0 => if tpl >= 8 || rows.div_ceil(32) * gy < 320 { 2 } else { 4 },
+            r => r as usize,
+        };
         Some(([&self.wspec(ty)[..], &[tpl as u32, rpw as u32]].concat(), [rows.div_ceil(8 * rpw), gy, 1]))
     }
     fn wspec(&self, ty: GgmlType) -> [u32; 5] {

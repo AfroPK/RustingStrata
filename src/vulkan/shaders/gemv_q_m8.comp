@@ -85,7 +85,7 @@ void main() {
     }
     barrier();
 
-    precise float acc[RPW][TPL];
+    float acc[RPW][TPL];
     [[unroll]] for (uint k = 0u; k < RPW; k++)
         [[unroll]] for (uint i = 0u; i < TPL; i++) acc[k][i] = 0.0;
 
@@ -118,8 +118,10 @@ void main() {
             float dx = s_xd[db + t * 8u + (ks >> 1u)];
             float sx = MIN ? s_msx[mb + t * 16u + ks] : 0.0;
             [[unroll]] for (uint k = 0u; k < RPW; k++) {
-                int dot = dotPacked4x8EXT(int(lo[k]), int(xa.x)) + dotPacked4x8EXT(int(hi[k]), int(xa.y))
-                        + dotPacked4x8EXT(int(pl[k]), int(xc.x)) + dotPacked4x8EXT(int(ph[k]), int(xc.y));
+                int dot = dotPacked4x8EXT(int(lo[k]), int(xa.x));
+                dot += dotPacked4x8EXT(int(hi[k]), int(xa.y));
+                dot += dotPacked4x8EXT(int(pl[k]), int(xc.x));
+                dot += dotPacked4x8EXT(int(ph[k]), int(xc.y));
                 acc[k][i] = fma(d[k] * dx, float(dot), acc[k][i]);
                 if (MIN) acc[k][i] = fma(mn[k], sx, acc[k][i]);
             }
